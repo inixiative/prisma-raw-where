@@ -1,0 +1,636 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { defineRawWherePredicate, rawWhere, self } from '../src/index';
+import { SENTINEL_PREFIX } from '../src/registry';
+import { Prisma } from './fixtures/generated/client';
+import { startTestHarness } from './fixtures/harness';
+
+let harness: Awaited<ReturnType<typeof startTestHarness>>;
+
+beforeAll(async () => {
+  harness = await startTestHarness();
+});
+
+beforeEach(async () => {
+  await harness.reset();
+});
+
+afterAll(async () => {
+  await harness.close();
+});
+
+const ids = (rows: Array<{ id: string }>): string[] => rows.map((r) => r.id).sort();
+const exec = <T>(thenable: PromiseLike<T>): Promise<T> => Promise.resolve(thenable);
+
+describe('Prisma 7 + PrismaPg + PGlite integration', () => {
+  describe('relative comparisons, arithmetic, regex, JSON, arrays, subqueries', () => {
+    test('relative date comparison with make_interval arithmetic', async () => {
+      // Duration > 2 days: ev-1 (4d), ev-4 (10d), ev-5 (7d). ev-2 is 1d, ev-3 has NULL endsAt.
+      const longerThanDays = defineRawWherePredicate(
+        'longerThanDays',
+        ({ days }: { days: number }) =>
+          Prisma.sql`${self}."endsAt" > ${self}."startsAt" + make_interval(days => ${days})`,
+      );
+
+      const rows = await harness.prisma.event.findMany({
+        where: { deletedAt: null, AND: [longerThanDays({ days: 2 })] },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1', 'ev-4']);
+    });
+
+    test('nested Prisma.sql composition, Prisma.join, and col() helper', async () => {
+      const col = (name: string) => Prisma.sql`${self}.${Prisma.raw(`"${name}"`)}`;
+      const budgetGap = Prisma.sql`${col('budget')} - ${col('spent')}`;
+      const statuses = ['active', 'archived'];
+
+      // ev-1: 1000 - 250.5 = 749.5 (> 100), active
+      // ev-2: 500 - 600 = -100
+      // ev-4: 2000 - 1990 = 10
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          AND: [
+            rawWhere(
+              Prisma.sql`${budgetGap} > ${new Prisma.Decimal('100.00')} AND ${col('status')}::text IN (${Prisma.join(statuses)})`,
+            ),
+          ],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1']);
+    });
+
+    test('regex (~*), JSONB extraction, and Postgres array membership', async () => {
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          AND: [
+            rawWhere(Prisma.sql`${self}."title" ~* ${'^(launch|summit)$'}`),
+            rawWhere(Prisma.sql`${self}."meta"->>'tier' = ${'gold'}`),
+            rawWhere(Prisma.sql`${'vip'} = ANY(${self}."tags")`),
+          ],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1', 'ev-4']);
+    });
+
+    test('correlated EXISTS for cross-relation comparison and atLeast N (OFFSET N-1)', async () => {
+      // Events whose parent org has tier >= 3 AND have at least 2 tasks
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          AND: [
+            rawWhere(
+              Prisma.sql`EXISTS (SELECT 1 FROM "public"."Organization" o WHERE o."id" = ${self}."organizationId" AND o."deletedAt" IS NULL AND o."tier" >= ${3})`,
+            ),
+            rawWhere(
+              Prisma.sql`EXISTS (SELECT 1 FROM "public"."Task" t WHERE t."eventId" = ${self}."id" OFFSET ${1})`,
+            ),
+          ],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1', 'ev-2']);
+    });
+  });
+
+  describe('every Prisma query position, boolean combinator, and 3VL semantics', () => {
+    test('NOT enforces two-valued logic on NULL rows via IS TRUE', async () => {
+      // startsAt < endsAt is TRUE for ev-1, ev-2, ev-4, ev-5, and SQL NULL for ev-3 (endsAt IS NULL).
+      // Under NOT, ev-3 MUST match because ((NULL) IS TRUE) is FALSE -> NOT FALSE is TRUE.
+      const hasDuration = rawWhere(Prisma.sql`${self}."endsAt" > ${self}."startsAt"`);
+      const rows = await harness.prisma.event.findMany({
+        where: { NOT: hasDuration },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-3']);
+    });
+
+    test('OR mixes rawWhere with standard Prisma filters', async () => {
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          OR: [
+            rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`), // ev-2
+            { status: 'draft' }, // ev-3
+          ],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-2', 'ev-3']);
+    });
+
+    test('AND combines rawWhere with an explicit id equality and reuses the same leaf twice', async () => {
+      const highViews = rawWhere(Prisma.sql`${self}."views" >= ${1000}`);
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          AND: [{ id: 'ev-1' }, highViews, highViews],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1']);
+    });
+
+    test('to-many some, every (critical 3VL NULL check!), and none', async () => {
+      const dueAfterOct1 = rawWhere(
+        Prisma.sql`${self}."dueAt" > ${new Date('2026-10-01T00:00:00Z')}`,
+      );
+
+      // some: ev-1 (t-1..3), ev-2 (t-4), ev-4 (t-6)
+      const someRows = await harness.prisma.event.findMany({
+        where: { deletedAt: null, tasks: { some: dueAfterOct1 } },
+        select: { id: true },
+      });
+      expect(ids(someRows)).toEqual(['ev-1', 'ev-2', 'ev-4']);
+
+      // every: ev-2 has t-5 with dueAt = NULL!
+      // Without `IS TRUE`, NOT (NULL) would be falsy and ev-2 would WRONGLY pass `every`.
+      // With `IS TRUE`, ev-2 is excluded; ev-1, ev-3 (0 tasks = vacuously true), ev-4 pass.
+      const everyRows = await harness.prisma.event.findMany({
+        where: { deletedAt: null, tasks: { every: dueAfterOct1 } },
+        select: { id: true },
+      });
+      expect(ids(everyRows)).toEqual(['ev-1', 'ev-3', 'ev-4']);
+
+      // none: ev-3 has 0 tasks; test 3VL NULL on none as well:
+      // For `dueAt < 2026-10-01`, all non-null dueAts are > Oct 1 (FALSE) and t-5 is NULL (IS TRUE -> FALSE),
+      // so ALL non-deleted events match `none`.
+      const noneRows = await harness.prisma.event.findMany({
+        where: { deletedAt: null, tasks: { none: dueAfterOct1 } },
+        select: { id: true },
+      });
+      expect(ids(noneRows)).toEqual(['ev-3']);
+
+      const dueBeforeOct1 = rawWhere(
+        Prisma.sql`${self}."dueAt" < ${new Date('2026-10-01T00:00:00Z')}`,
+      );
+      const noneWithNullChild = await harness.prisma.event.findMany({
+        where: { deletedAt: null, tasks: { none: dueBeforeOct1 } },
+        select: { id: true },
+      });
+      expect(ids(noneWithNullChild)).toEqual(['ev-1', 'ev-2', 'ev-3', 'ev-4']);
+    });
+
+    test('nested to-many inside to-many (Organization -> Event -> Task)', async () => {
+      const rows = await harness.prisma.organization.findMany({
+        where: {
+          events: {
+            some: {
+              tasks: {
+                some: rawWhere(Prisma.sql`${self}."priority" >= ${5} AND ${self}."done" = ${true}`),
+              },
+            },
+          },
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['org-2']);
+    });
+
+    test('optional to-one relation is and isNot (with NULL FK and 3VL)', async () => {
+      // ev-1 -> sponsor org-1 (tier 3), ev-2 -> sponsor org-2 (tier 1), ev-3/ev-4 -> sponsor NULL
+      const highTier = rawWhere(Prisma.sql`${self}."tier" >= ${3}`);
+      const withHighSponsor = await harness.prisma.event.findMany({
+        where: { deletedAt: null, sponsor: { is: highTier } },
+        select: { id: true },
+      });
+      expect(ids(withHighSponsor)).toEqual(['ev-1']);
+
+      // isNot matches rows with a sponsor NOT matching highTier AND rows with NULL sponsor
+      const notHighSponsor = await harness.prisma.event.findMany({
+        where: { deletedAt: null, sponsor: { isNot: highTier } },
+        select: { id: true },
+      });
+      expect(ids(notHighSponsor)).toEqual(['ev-2', 'ev-3', 'ev-4']);
+    });
+
+    test('findUnique with AND, findFirst, filtered _count, and guarded delete', async () => {
+      const overBudget = rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`);
+
+      const uniqueMatch = await harness.prisma.event.findUnique({
+        where: { id: 'ev-2', AND: [overBudget] },
+        select: { id: true },
+      });
+      expect(uniqueMatch).toEqual({ id: 'ev-2' });
+
+      const uniqueMiss = await harness.prisma.event.findUnique({
+        where: { id: 'ev-1', AND: [overBudget] },
+        select: { id: true },
+      });
+      expect(uniqueMiss).toBeNull();
+
+      const first = await harness.prisma.event.findFirst({
+        where: overBudget,
+        select: { id: true },
+      });
+      expect(first).toEqual({ id: 'ev-2' });
+
+      // Filtered _count on to-many relation
+      const counted = await harness.prisma.event.findMany({
+        where: { id: { in: ['ev-1', 'ev-2'] } },
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          _count: {
+            select: {
+              tasks: {
+                where: rawWhere(
+                  Prisma.sql`${self}."priority" <= ${2} AND ${self}."done" = ${true}`,
+                ),
+              },
+            },
+          },
+        },
+      });
+      expect(counted).toEqual([
+        { id: 'ev-1', _count: { tasks: 2 } },
+        { id: 'ev-2', _count: { tasks: 1 } },
+      ]);
+
+      // Guarded delete: fails when predicate does not match, succeeds when it does
+      await expect(
+        exec(
+          harness.prisma.task.delete({
+            where: {
+              id: 't-1',
+              AND: [rawWhere(Prisma.sql`${self}."priority" > ${10}`)],
+            },
+          }),
+        ),
+      ).rejects.toThrow();
+
+      const deleted = await harness.prisma.task.delete({
+        where: {
+          id: 't-5',
+          AND: [rawWhere(Prisma.sql`${self}."dueAt" IS NULL`)],
+        },
+        select: { id: true },
+      });
+      expect(deleted).toEqual({ id: 't-5' });
+    });
+
+    test('to-one relation filter (Prisma LEFT JOIN j0)', async () => {
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          organization: rawWhere(Prisma.sql`${self}."tier" * 2 >= ${6}`),
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1', 'ev-2', 'ev-3']);
+    });
+
+    test('include child where works both with matching parents and 0 parents', async () => {
+      const urgentTask = rawWhere(
+        Prisma.sql`${self}."priority" <= ${2} AND ${self}."done" = ${true}`,
+      );
+
+      const withParents = await harness.prisma.event.findMany({
+        where: { id: { in: ['ev-1', 'ev-2'] } },
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          tasks: { where: urgentTask, select: { id: true }, orderBy: { id: 'asc' } },
+        },
+      });
+      expect(withParents).toEqual([
+        { id: 'ev-1', tasks: [{ id: 't-1' }, { id: 't-2' }] },
+        { id: 'ev-2', tasks: [{ id: 't-4' }] },
+      ]);
+
+      // 0 parents: child include query legitimately never runs.
+      const noParents = await harness.prisma.event.findMany({
+        where: { id: 'does-not-exist' },
+        select: { id: true, tasks: { where: urgentTask, select: { id: true } } },
+      });
+      expect(noParents).toEqual([]);
+    });
+
+    test('reused where across Promise.all([findMany, count]), cursor pagination, aggregate, and groupBy', async () => {
+      const where = {
+        deletedAt: null,
+        AND: [
+          rawWhere(
+            Prisma.sql`${self}."endsAt" IS NOT NULL AND ${self}."endsAt" > ${self}."startsAt"`,
+          ),
+        ],
+      };
+
+      const [page1, total] = await Promise.all([
+        harness.prisma.event.findMany({
+          where,
+          orderBy: { id: 'asc' },
+          take: 2,
+          select: { id: true },
+        }),
+        harness.prisma.event.count({ where }),
+      ]);
+      expect(page1.map((r) => r.id)).toEqual(['ev-1', 'ev-2']);
+      expect(total).toBe(3);
+
+      const second = page1[1];
+      if (!second) throw new Error('expected page1 to have 2 items');
+      const page2 = await harness.prisma.event.findMany({
+        where,
+        orderBy: { id: 'asc' },
+        cursor: { id: second.id },
+        skip: 1,
+        take: 2,
+        select: { id: true },
+      });
+      expect(page2.map((r) => r.id)).toEqual(['ev-4']);
+
+      const agg = await harness.prisma.event.aggregate({ where, _count: { id: true } });
+      expect(agg._count.id).toBe(3);
+
+      const grouped = await harness.prisma.event.groupBy({
+        by: ['organizationId'],
+        where,
+        _count: { id: true },
+        orderBy: { organizationId: 'asc' },
+      });
+      expect(grouped).toEqual([
+        { organizationId: 'org-1', _count: { id: 2 } },
+        { organizationId: 'org-2', _count: { id: 1 } },
+      ]);
+    });
+
+    test('writes: guarded update, updateMany, updateManyAndReturn, deleteMany', async () => {
+      const overBudget = rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`);
+
+      // Guarded update succeeds when predicate holds (ev-2: 600 > 500)
+      const updated = await harness.prisma.event.update({
+        where: { id: 'ev-2', AND: [overBudget] },
+        data: { title: 'Retro Over Budget' },
+        select: { id: true, title: true },
+      });
+      expect(updated).toEqual({ id: 'ev-2', title: 'Retro Over Budget' });
+
+      // Guarded update fails with P2025 when predicate does not hold (ev-1: 250.5 <= 1000)
+      await expect(
+        exec(
+          harness.prisma.event.update({
+            where: { id: 'ev-1', AND: [overBudget] },
+            data: { title: 'Should Not Update' },
+          }),
+        ),
+      ).rejects.toThrow();
+
+      // updateManyAndReturn
+      const returned = await harness.prisma.event.updateManyAndReturn({
+        where: { deletedAt: null, AND: [rawWhere(Prisma.sql`${self}."views" >= ${5000000000n}`)] },
+        data: { title: 'Viral' },
+        select: { id: true, title: true },
+      });
+      expect(ids(returned)).toEqual(['ev-1', 'ev-4']);
+
+      // updateMany
+      const many = await harness.prisma.event.updateMany({
+        where: rawWhere(Prisma.sql`${self}."endsAt" IS NULL`),
+        data: { title: 'Still Open' },
+      });
+      expect(many.count).toBe(1);
+
+      // deleteMany
+      const deletedTasks = await harness.prisma.task.deleteMany({
+        where: rawWhere(Prisma.sql`${self}."dueAt" IS NULL`),
+      });
+      expect(deletedTasks.count).toBe(1);
+    });
+
+    test('interactive $transaction (commit and rollback) and batch $transaction', async () => {
+      const overBudget = rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`);
+
+      // Interactive commit
+      const txIds = await harness.prisma.$transaction(async (tx) => {
+        const found = await tx.event.findMany({ where: overBudget, select: { id: true } });
+        await tx.event.updateMany({ where: overBudget, data: { title: 'Flagged in TX' } });
+        return ids(found);
+      });
+      expect(txIds).toEqual(['ev-2']);
+      const afterCommit = await harness.prisma.event.findUnique({
+        where: { id: 'ev-2' },
+        select: { title: true },
+      });
+      expect(afterCommit?.title).toBe('Flagged in TX');
+
+      // Interactive rollback
+      await expect(
+        harness.prisma.$transaction(async (tx) => {
+          await tx.event.updateMany({ where: overBudget, data: { title: 'Rolled Back' } });
+          throw new Error('force rollback');
+        }),
+      ).rejects.toThrow('force rollback');
+      const afterRollback = await harness.prisma.event.findUnique({
+        where: { id: 'ev-2' },
+        select: { title: true },
+      });
+      expect(afterRollback?.title).toBe('Flagged in TX');
+
+      // Batch $transaction([findMany, count])
+      const [batchRows, batchCount] = await harness.prisma.$transaction([
+        harness.prisma.event.findMany({ where: overBudget, select: { id: true } }),
+        harness.prisma.event.count({ where: overBudget }),
+      ]);
+      expect(ids(batchRows)).toEqual(['ev-2']);
+      expect(batchCount).toBe(1);
+    });
+  });
+
+  describe('schema edge cases: @db.Uuid, @@map/@map anchor, non-public schema, softDeleteScope', () => {
+    test('@db.Uuid primary key splices cleanly with text sentinel', async () => {
+      const rows = await harness.prisma.uuidRecord.findMany({
+        where: rawWhere(Prisma.sql`${self}."score" > ${self}."cap"`),
+        select: { id: true, label: true },
+      });
+      expect(rows).toEqual([{ id: '22222222-2222-4222-8222-222222222222', label: 'over' }]);
+    });
+
+    test('@@map table and @map non-id anchor column', async () => {
+      const rows = await harness.prisma.mappedItem.findMany({
+        where: rawWhere(Prisma.sql`${self}."item_amount" >= ${self}."item_limit"`, {
+          anchorField: 'code',
+          anchorColumn: 'item_code',
+        }),
+        select: { code: true },
+        orderBy: { code: 'asc' },
+      });
+      expect(rows.map((r) => r.code)).toEqual(['m-2', 'm-3']);
+    });
+
+    test('non-public Postgres schema (@@schema("audit"))', async () => {
+      const rows = await harness.prisma.auditEntry.findMany({
+        where: rawWhere(Prisma.sql`${self}."weight" > ${self}."minRef"`),
+        select: { id: true, action: true },
+      });
+      expect(rows).toEqual([{ id: 'a-2', action: 'export' }]);
+    });
+
+    test('composes cleanly with stacked soft-delete extension (even under OR)', async () => {
+      const softDeleteExt = Prisma.defineExtension({
+        name: 'softDelete',
+        query: {
+          $allModels: {
+            async $allOperations({ model, args, query }) {
+              if (model !== 'Event') return query(args);
+              const next = { ...(args as Record<string, unknown>) };
+              next.where = next.where
+                ? { AND: [next.where, { deletedAt: null }] }
+                : { deletedAt: null };
+              return query(next as typeof args);
+            },
+          },
+        },
+      });
+
+      const scopedClient = harness.prisma.$extends(softDeleteExt);
+
+      // ev-5 is soft-deleted and matches startsAt < endsAt; must still be filtered out!
+      const rows = await scopedClient.event.findMany({
+        where: {
+          OR: [rawWhere(Prisma.sql`${self}."endsAt" > ${self}."startsAt"`), { title: 'Gone' }],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1', 'ev-2', 'ev-4']);
+    });
+
+    test('handles >10 parameters without $1 colliding with $10/$11 and nested-write where', async () => {
+      // Force >10 SQL parameters before and after the sentinel so $1 vs $10/$11 is exercised.
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          id: { in: ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'x1', 'x2', 'x3', 'x4', 'x5'] },
+          AND: [
+            rawWhere(Prisma.sql`${self}."budget" > ${100}`),
+            rawWhere(Prisma.sql`${self}."spent" < ${500}`),
+          ],
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1']);
+
+      // Nested write with rawWhere inside child updateMany
+      await harness.prisma.organization.update({
+        where: { id: 'org-1' },
+        data: {
+          events: {
+            updateMany: {
+              where: rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`),
+              data: { title: 'Nested Flagged' },
+            },
+          },
+        },
+      });
+      const updated = await harness.prisma.event.findMany({
+        where: { title: 'Nested Flagged' },
+        select: { id: true },
+      });
+      expect(ids(updated)).toEqual(['ev-2']);
+    });
+  });
+
+  describe('value serialization under non-UTC session timezones', () => {
+    test('Date against timestamp and timestamptz stays exact under America/New_York and Pacific/Kiritimati', async () => {
+      const cutoff = new Date('2026-10-05T00:00:00.000Z');
+      for (const tz of ['America/New_York', 'Pacific/Kiritimati', 'UTC']) {
+        await harness.db.exec(`SET TIME ZONE '${tz}'`);
+        // ev-1 startsAt 2026-10-01 10:00, ev-5 startsAt 2026-10-01 10:00 (deleted)
+        const byTimestamp = await harness.prisma.event.findMany({
+          where: {
+            deletedAt: null,
+            AND: [rawWhere(Prisma.sql`${self}."startsAt" < ${cutoff}`)],
+          },
+          select: { id: true },
+        });
+        expect(ids(byTimestamp)).toEqual(['ev-1']);
+
+        // ev-4 scheduledAt is 2026-10-20 15:00:00+00
+        const byTimestamptz = await harness.prisma.event.findMany({
+          where: {
+            deletedAt: null,
+            AND: [
+              rawWhere(Prisma.sql`${self}."scheduledAt" = ${new Date('2026-10-20T15:00:00.000Z')}`),
+            ],
+          },
+          select: { id: true },
+        });
+        expect(ids(byTimestamptz)).toEqual(['ev-4']);
+      }
+      await harness.db.exec(`SET TIME ZONE 'UTC'`);
+    });
+
+    test('Decimal, BigInt, Bytes (Uint8Array), Postgres arrays (including empty & typed), plain JSON object, and cast NULL', async () => {
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          AND: [
+            rawWhere(Prisma.sql`${self}."budget" = ${new Prisma.Decimal('1000.00')}`),
+            rawWhere(Prisma.sql`${self}."views" = ${5000000000n}`),
+            rawWhere(Prisma.sql`${self}."payload" = ${new Uint8Array([0xde, 0xad, 0xbe, 0xef])}`),
+            rawWhere(Prisma.sql`${self}."tags" && ${['vip', 'missing']}`),
+            rawWhere(Prisma.sql`NOT (${self}."tags" && ${[]})`),
+            rawWhere(
+              Prisma.sql`${self}."budget" = ANY(${[new Prisma.Decimal('1000.00'), new Prisma.Decimal('999.00')]})`,
+            ),
+            rawWhere(Prisma.sql`${self}."views" = ANY(${[5000000000n, 1n]})`),
+            rawWhere(Prisma.sql`${self}."meta" @> ${{ tier: 'gold' }}::jsonb`),
+            rawWhere(Prisma.sql`${null}::text IS NULL`),
+          ],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-1']);
+    });
+  });
+
+  describe('security and fail-closed guarantees', () => {
+    test('trailing SQL line comment (--) does not swallow closing IS TRUE wrapper', async () => {
+      const rows = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          AND: [rawWhere(Prisma.sql`${self}."spent" > ${self}."budget" -- trailing comment`)],
+        },
+        select: { id: true },
+      });
+      expect(ids(rows)).toEqual(['ev-2']);
+    });
+
+    test('forged sentinel prefix in user input throws unspliced_sentinel (including under NOT and arrays)', async () => {
+      const forged = `${SENTINEL_PREFIX}attacker-forged`;
+
+      for (const run of [
+        () => harness.prisma.event.findMany({ where: { id: forged } }),
+        () => harness.prisma.event.findMany({ where: { NOT: { id: forged } } }),
+        () => harness.prisma.event.findMany({ where: { title: forged } }),
+        () => harness.prisma.event.findMany({ where: { id: { in: [forged] } } }),
+      ]) {
+        await expect(exec(run())).rejects.toThrow(/unspliced|sentinel/i);
+      }
+    });
+
+    test('wrong anchorColumn throws pattern_mismatch and rolls back an interactive $transaction', async () => {
+      const wrongCol = rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`, {
+        anchorField: 'id',
+        anchorColumn: 'wrong_column',
+      });
+      await expect(exec(harness.prisma.event.findMany({ where: wrongCol }))).rejects.toThrow(
+        /expected exactly 1 predicate/i,
+      );
+
+      await expect(
+        harness.prisma.$transaction(async (tx) => {
+          await tx.event.update({ where: { id: 'ev-1' }, data: { title: 'Should Rollback' } });
+          await tx.event.findMany({ where: wrongCol });
+        }),
+      ).rejects.toThrow(/expected exactly 1 predicate/i);
+
+      const ev1 = await harness.prisma.event.findUnique({
+        where: { id: 'ev-1' },
+        select: { title: true },
+      });
+      expect(ev1?.title).toBe('Launch');
+    });
+  });
+});

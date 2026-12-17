@@ -1,0 +1,91 @@
+generator client {
+  provider = "prisma-client"
+  output   = "./generated"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["public", "audit"]
+}
+
+enum EventStatus {
+  draft
+  active
+  archived
+
+  @@schema("public")
+}
+
+model Organization {
+  id        String    @id
+  name      String
+  plan      String?
+  tier      Int       @default(1)
+  deletedAt DateTime?
+  events    Event[]   @relation("OrgEvents")
+  sponsored Event[]   @relation("SponsoredEvents")
+
+  @@schema("public")
+}
+
+model Event {
+  id             String        @id
+  organizationId String
+  organization   Organization  @relation("OrgEvents", fields: [organizationId], references: [id])
+  sponsorId      String?
+  sponsor        Organization? @relation("SponsoredEvents", fields: [sponsorId], references: [id])
+  title          String
+  startsAt       DateTime
+  endsAt         DateTime?
+  scheduledAt    DateTime?    @db.Timestamptz(6)
+  budget         Decimal?     @db.Decimal(12, 2)
+  spent          Decimal?     @db.Decimal(12, 2)
+  views          BigInt?
+  tags           String[]
+  meta           Json?
+  payload        Bytes?
+  status         EventStatus  @default(draft)
+  deletedAt      DateTime?
+  tasks          Task[]
+
+  @@schema("public")
+}
+
+model Task {
+  id        String    @id
+  eventId   String
+  event     Event     @relation(fields: [eventId], references: [id])
+  title     String
+  priority  Int
+  done      Boolean   @default(false)
+  dueAt     DateTime?
+
+  @@schema("public")
+}
+
+model UuidRecord {
+  id    String @id @db.Uuid
+  label String
+  score Int
+  cap   Int
+
+  @@schema("public")
+}
+
+model MappedItem {
+  code   String @id @map("item_code")
+  amount Int    @map("item_amount")
+  limit  Int    @map("item_limit")
+
+  @@map("mapped_items")
+  @@schema("public")
+}
+
+model AuditEntry {
+  id     String @id
+  action String
+  weight Int
+  minRef Int
+
+  @@schema("audit")
+}

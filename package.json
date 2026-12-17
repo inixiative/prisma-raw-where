@@ -1,0 +1,84 @@
+{
+  "name": "@inixiative/prisma-raw-where",
+  "version": "0.1.0",
+  "description": "Parameterized Prisma.sql predicates spliced directly into Prisma 7 where clauses via SqlDriverAdapter, with zero WhereInput type changes",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "bun test --timeout 30000",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "generate:fixtures": "cd test/fixtures && prisma generate && prisma migrate diff --from-empty --to-schema schema.prisma --script -o generated/schema.sql",
+    "check:all": "bun run generate:fixtures && bun run typecheck && bun run lint && bun run test",
+    "check": "inixiative-config bounded -- bun run check:all",
+    "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then root=\"$(dirname \"$(git rev-parse --path-format=absolute --git-common-dir)\")\"; if [ -x \"$root/node_modules/.bin/lefthook\" ]; then (cd \"$root\" && ./node_modules/.bin/lefthook install); fi; fi && if git rev-parse --git-dir >/dev/null 2>&1 && [ -x node_modules/.bin/inixiative-config ]; then bun ./node_modules/.bin/inixiative-config standards; fi",
+    "prepublishOnly": "bun run check && bun run build"
+  },
+  "keywords": [
+    "prisma",
+    "prisma-7",
+    "sql",
+    "where",
+    "postgres",
+    "driver-adapter",
+    "typescript"
+  ],
+  "author": "Aron Greenspan",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/inixiative/prisma-raw-where.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "peerDependencies": {
+    "@prisma/client": ">=7.0.0 <8.0.0",
+    "@prisma/driver-adapter-utils": ">=7.0.0 <8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@prisma/client": {
+      "optional": true
+    },
+    "@prisma/driver-adapter-utils": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.2",
+    "@electric-sql/pglite": "^0.4.1",
+    "@electric-sql/pglite-socket": "0.1.1",
+    "@inixiative/config": "^0.5.273",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "@prisma/driver-adapter-utils": "7.10.1",
+    "@types/bun": "1.4.4",
+    "@types/node": "^25.3.5",
+    "lefthook": "2.1.9",
+    "prisma": "7.10.1",
+    "tsup": "8.5.1",
+    "typescript": "6.0.3"
+  },
+  "packageManager": "bun@1.4.4"
+}

@@ -1,0 +1,6 @@
+{
+  "extends": ["@inixiative/config/biome/base.json"],
+  "files": {
+    "includes": ["!test/fixtures/generated"]
+  }
+}
