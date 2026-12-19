@@ -29,6 +29,27 @@ const assertNoUnsplicedSentinelInArray = (arg: unknown, index: number): void => 
   }
 };
 
+const ciWord = (word: string): string =>
+  word.replace(/[a-z]/gi, (ch) => `[${ch.toLowerCase()}${ch.toUpperCase()}]`);
+
+const ciPhrase = (phrase: string): string => phrase.split(' ').map(ciWord).join('\\s+');
+
+// why: match only PostgreSQL's closed set of multi-word SQL standard type names plus single
+// (optionally schema-qualified) type identifiers so `$1::uuid AND ...` never swallows `AND`/`OR`/`ORDER`.
+const MULTI_WORD_PG_TYPE = [
+  ciPhrase('character varying'),
+  ciPhrase('double precision'),
+  ciPhrase('bit varying'),
+  `${ciWord('timestamp')}(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+(?:${ciWord('with')}|${ciWord('without')})\\s+${ciPhrase('time zone')}`,
+  `${ciWord('time')}(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+(?:${ciWord('with')}|${ciWord('without')})\\s+${ciPhrase('time zone')}`,
+  `${ciWord('national')}\\s+(?:${ciWord('character')}|${ciWord('char')})(?:\\s+${ciWord('varying')})?`,
+].join('|');
+
+const SINGLE_PG_TYPE =
+  '(?:(?:"(?:[^"]|"")+"|[a-zA-Z_][\\w$]*)(?:\\.(?:"(?:[^"]|"")+"|[a-zA-Z_][\\w$]*))?)';
+
+const PG_TYPE_NAME = `(?:(?:${MULTI_WORD_PG_TYPE}|${SINGLE_PG_TYPE})(?:\\s*\\(\\s*\\d+(?:\\s*,\\s*\\d+)?\\s*\\))?(?:\\s*\\[\\s*\\])*)`;
+
 // why: locates Prisma's emitted `<qualifier>."<anchorColumn>" = $k` by parameter index while
 // tolerating balanced parens and multi-word / parameterized Postgres casts (`::character varying(36)`, `CAST($1 AS varchar(255))`).
 const anchorPredicatePatternFor = (anchorColumn: string, paramNumber: number): RegExp => {
@@ -36,9 +57,7 @@ const anchorPredicatePatternFor = (anchorColumn: string, paramNumber: number): R
   const qualifier = `(${identifier}(?:\\.${identifier})?)`;
   const quotedColumn = `"${escapeRegExp(anchorColumn.replace(/"/g, '""'))}"`;
   const lhs = `(?:\\(\\s*${qualifier}\\.${quotedColumn}\\s*\\)|${qualifier}\\.${quotedColumn})`;
-  const pgTypeName =
-    '(?:[a-zA-Z_][\\w."]*(?:\\s+[a-zA-Z_][\\w]*)*)(?:\\s*\\(\\s*\\d+(?:\\s*,\\s*\\d+)?\\s*\\))?(?:\\s*\\[\\])?';
-  const param = `(?:CAST\\(\\s*\\$${paramNumber}(?!\\d)\\s+AS\\s+${pgTypeName}\\s*\\)|\\$${paramNumber}(?!\\d)(?:::${pgTypeName})?)`;
+  const param = `(?:${ciWord('CAST')}\\(\\s*\\$${paramNumber}(?!\\d)\\s+${ciWord('AS')}\\s+${PG_TYPE_NAME}\\s*\\)|\\$${paramNumber}(?!\\d)(?:::${PG_TYPE_NAME})?)`;
   const rhs = `(?:\\(\\s*${param}\\s*\\)|${param})`;
   return new RegExp(`${lhs}\\s*=\\s*${rhs}`, 'g');
 };

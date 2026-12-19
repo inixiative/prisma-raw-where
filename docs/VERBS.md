@@ -9,7 +9,7 @@ function (public or internal) starts with `get`.
 | Verb | Name | What it does |
 | --- | --- | --- |
 | wrap an adapter | `createRawWhereAdapter` | Wraps a PostgreSQL Prisma 7 `SqlDriverAdapterFactory` so every `queryRaw`, `executeRaw`, shadow DB connection, and interactive transaction splices registered `rawWhere` sentinels and refuses unspliced ones. |
-| check adapter registration | `hasRawWhereAdapter` | Whether `createRawWhereAdapter` has wrapped a Prisma adapter in this process (guards against fail-open `NOT` when an adapter wasn't wired). |
+| test client capability | `isRawWhereClient` | Whether a Prisma 7 client (base, `$extends`, or interactive `$transaction` client) is backed by `createRawWhereAdapter` — prevents a second unwrapped client in the same process from executing sentinels as literals. |
 | wrap a predicate | `rawWhere` | Wraps a parameterized `Prisma.sql` fragment as a Prisma-compatible `where` leaf carrying a registered opaque sentinel. |
 | declare a predicate | `defineRawWherePredicate` | Declares a named, reusable `rawWhere` builder function with typed parameters. |
 | test a leaf | `isRawWhereLeaf` | Whether a value is a registered `rawWhere` leaf (matching its `anchorField`) or its inner filter object. |

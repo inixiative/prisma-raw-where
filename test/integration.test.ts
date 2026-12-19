@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { defineRawWherePredicate, rawWhere, self } from '../src/index';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { defineRawWherePredicate, isRawWhereClient, rawWhere, self } from '../src/index';
 import { SENTINEL_PREFIX } from '../src/registry';
-import { Prisma } from './fixtures/generated/client';
+import { Prisma, PrismaClient } from './fixtures/generated/client';
 import { startTestHarness } from './fixtures/harness';
 
 let harness: Awaited<ReturnType<typeof startTestHarness>>;
@@ -669,6 +670,36 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { title: true },
       });
       expect(ev1?.title).toBe('Launch');
+    });
+
+    test('isRawWhereClient distinguishes wrapped Client A (base, $extends, $transaction) from plain Client B in the same process', async () => {
+      const plainClientB = new PrismaClient({
+        adapter: new PrismaPg({ connectionString: 'postgresql://postgres@localhost/unused' }),
+      });
+      const extendedA = harness.prisma.$extends({
+        name: 'scope',
+        query: { $allModels: { $allOperations: ({ args, query }) => query(args) } },
+      });
+      const extendedB = plainClientB.$extends({
+        name: 'scope',
+        query: { $allModels: { $allOperations: ({ args, query }) => query(args) } },
+      });
+
+      expect(isRawWhereClient(harness.prisma)).toBe(true);
+      expect(isRawWhereClient(extendedA)).toBe(true);
+      expect(isRawWhereClient(plainClientB)).toBe(false);
+      expect(isRawWhereClient(extendedB)).toBe(false);
+
+      await extendedA.$transaction(async (tx) => {
+        expect(isRawWhereClient(tx)).toBe(true);
+        const found = await tx.event.findMany({
+          where: rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`),
+          select: { id: true },
+        });
+        expect(ids(found)).toEqual(['ev-2']);
+      });
+
+      await plainClientB.$disconnect();
     });
   });
 

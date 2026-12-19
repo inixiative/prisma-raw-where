@@ -7,11 +7,30 @@ import type {
 import { RawWhereError } from './errors';
 import { spliceQuery } from './splice';
 
-const ADAPTER_REGISTERED = Symbol.for('inixiative.prisma-raw-where.adapterRegistered');
+const WRAPPED_ADAPTERS_KEY = Symbol.for('inixiative.prisma-raw-where.wrappedAdapters@1');
 
-/** Whether `createRawWhereAdapter` has wrapped a Prisma adapter in this process. */
-export const hasRawWhereAdapter = (): boolean =>
-  Boolean((globalThis as Record<symbol, unknown>)[ADAPTER_REGISTERED]);
+const wrappedAdapters = (): WeakSet<object> => {
+  const root = globalThis as Record<symbol, WeakSet<object> | undefined>;
+  root[WRAPPED_ADAPTERS_KEY] ??= new WeakSet<object>();
+  return root[WRAPPED_ADAPTERS_KEY];
+};
+
+/**
+ * Whether `client` (a base `PrismaClient`, an `$extends(...)` client, or an interactive
+ * `$transaction` client) is backed by a `createRawWhereAdapter(...)` driver adapter.
+ * Checking per-client prevents a second, unwrapped `PrismaClient` in the same process from
+ * executing a rawWhere sentinel as a literal string (which fails open under `NOT`/`every`).
+ */
+export const isRawWhereClient = (client: unknown): boolean => {
+  if (typeof client !== 'object' || client === null) return false;
+  const candidate = client as {
+    _engineConfig?: { adapter?: unknown };
+    _originalClient?: { _engineConfig?: { adapter?: unknown } };
+  };
+  const adapter =
+    candidate._engineConfig?.adapter ?? candidate._originalClient?._engineConfig?.adapter;
+  return typeof adapter === 'object' && adapter !== null && wrappedAdapters().has(adapter);
+};
 
 const wrapTransaction = (transaction: Transaction): Transaction =>
   new Proxy(transaction, {
@@ -60,9 +79,7 @@ export const createRawWhereAdapter = <Factory extends SqlDriverAdapterFactory>(
     );
   }
 
-  (globalThis as Record<symbol, unknown>)[ADAPTER_REGISTERED] = true;
-
-  return new Proxy(factory, {
+  const wrapped = new Proxy(factory, {
     get(target, prop) {
       if (prop === 'connect') {
         return async () => wrapAdapter(await target.connect());
@@ -77,4 +94,7 @@ export const createRawWhereAdapter = <Factory extends SqlDriverAdapterFactory>(
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
+
+  wrappedAdapters().add(wrapped);
+  return wrapped;
 };

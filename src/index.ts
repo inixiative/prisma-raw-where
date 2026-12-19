@@ -1,4 +1,4 @@
-export { createRawWhereAdapter, hasRawWhereAdapter } from './adapter';
+export { createRawWhereAdapter, isRawWhereClient } from './adapter';
 export { RawWhereError, type RawWhereErrorCode } from './errors';
 export { defineRawWherePredicate, rawWhere } from './rawWhere';
 export { isRawWhereLeaf, self } from './registry';

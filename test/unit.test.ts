@@ -9,7 +9,7 @@ import type {
 import {
   createRawWhereAdapter,
   defineRawWherePredicate,
-  hasRawWhereAdapter,
+  isRawWhereClient,
   isRawWhereLeaf,
   RawWhereError,
   type RawWhereErrorCode,
@@ -271,19 +271,46 @@ describe('spliceQuery mechanics and edge cases', () => {
     );
   });
 
-  test('tolerates Postgres casts (multi-word, parameterized, array, CAST) and whitespace in parens', () => {
+  test('tolerates Postgres casts (multi-word, parameterized, array, CAST) and preserves trailing AND/OR/ORDER BY suffixes', () => {
     const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
     const sentinel = leaf.id.equals;
 
-    const sqlShapes = [
-      'SELECT * FROM "public"."UuidRecord" WHERE ("public"."UuidRecord"."id" = $1::uuid AND "public"."UuidRecord"."cap" > $2)',
-      'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::character varying(36)',
-      'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::text[]',
-      'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = CAST($1 AS varchar(255))',
-      'SELECT * FROM "public"."UuidRecord" WHERE ( "public"."UuidRecord"."id" ) = ( CAST($1 AS character varying(36)) )',
+    const cases: { sql: string; expectedSuffix: string }[] = [
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ("public"."UuidRecord"."id" = $1::uuid AND "public"."UuidRecord"."cap" > $2)',
+        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2)',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ("public"."UuidRecord"."id" = $1::uuid OR "public"."UuidRecord"."cap" > $2)',
+        expectedSuffix: ' OR "public"."UuidRecord"."cap" > $2)',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::uuid ORDER BY "public"."UuidRecord"."id" ASC',
+        expectedSuffix: ' ORDER BY "public"."UuidRecord"."id" ASC',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::character varying(36) AND "public"."UuidRecord"."cap" > $2',
+        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::timestamp with time zone AND "public"."UuidRecord"."cap" > $2',
+        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::text[] AND "public"."UuidRecord"."cap" > $2',
+        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = CAST($1 AS varchar(255)) AND "public"."UuidRecord"."cap" > $2',
+        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
+      },
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ( "public"."UuidRecord"."id" ) = ( CAST($1 AS character varying(36)) ) OR "public"."UuidRecord"."cap" > $2',
+        expectedSuffix: ' OR "public"."UuidRecord"."cap" > $2',
+      },
     ];
 
-    for (const sql of sqlShapes) {
+    for (const { sql, expectedSuffix } of cases) {
       const hasSecond = sql.includes('$2');
       const out = spliceQuery({
         sql,
@@ -295,11 +322,11 @@ describe('spliceQuery mechanics and edge cases', () => {
             ]
           : [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
       });
-      // Balanced parentheses check
       const opens = (out.sql.match(/\(/g) ?? []).length;
       const closes = (out.sql.match(/\)/g) ?? []).length;
       expect(opens).toBe(closes);
       expect(out.sql).toContain('"public"."UuidRecord"."score" > $');
+      expect(out.sql.endsWith(expectedSuffix)).toBe(true);
       expect(out.args[0]).toBe('');
     }
   });
@@ -453,7 +480,6 @@ describe('spliceQuery mechanics and edge cases', () => {
 
 describe('createRawWhereAdapter proxy contract', () => {
   test('rejects non-postgres adapter factories immediately', () => {
-    expect(hasRawWhereAdapter()).toBe(false);
     const sqliteFactory = {
       provider: 'sqlite',
       adapterName: 'fake-sqlite',
@@ -461,7 +487,7 @@ describe('createRawWhereAdapter proxy contract', () => {
     } as unknown as SqlDriverAdapterFactory;
 
     expectRawWhereError(() => createRawWhereAdapter(sqliteFactory), 'invalid_options');
-    expect(hasRawWhereAdapter()).toBe(false);
+    expect(isRawWhereClient({ _engineConfig: { adapter: sqliteFactory } })).toBe(false);
   });
 
   test('wraps queryRaw, executeRaw, startTransaction, connectToShadowDb, preserves #private fields, rejects asynchronously, and is double-wrap idempotent', async () => {
@@ -524,9 +550,16 @@ describe('createRawWhereAdapter proxy contract', () => {
       }
     }
 
-    // Double-wrap to confirm idempotence
-    const wrapped = createRawWhereAdapter(createRawWhereAdapter(new FakeFactory()));
-    expect(hasRawWhereAdapter()).toBe(true);
+    // Double-wrap to confirm idempotence and per-client capability isolation
+    const plainFactory = new FakeFactory();
+    const wrapped = createRawWhereAdapter(createRawWhereAdapter(plainFactory));
+    expect(isRawWhereClient({ _engineConfig: { adapter: wrapped } })).toBe(true);
+    expect(isRawWhereClient({ _originalClient: { _engineConfig: { adapter: wrapped } } })).toBe(
+      true,
+    );
+    expect(isRawWhereClient({ _engineConfig: { adapter: plainFactory } })).toBe(false);
+    expect(isRawWhereClient(null)).toBe(false);
+    expect(isRawWhereClient({})).toBe(false);
     expect(wrapped.label).toBe('factory-private');
 
     const adapter = await wrapped.connect();
