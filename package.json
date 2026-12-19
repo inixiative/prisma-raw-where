@@ -1,6 +1,6 @@
 {
   "name": "@inixiative/prisma-raw-where",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Parameterized Prisma.sql predicates spliced directly into Prisma 7 where clauses via SqlDriverAdapter, with zero WhereInput type changes",
   "type": "module",
   "main": "./dist/index.cjs",

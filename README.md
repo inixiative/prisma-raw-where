@@ -1,82 +1,61 @@
 # @inixiative/prisma-raw-where
 
-> One of the [inixiative](https://www.inixiative.com) building blocks.
+Parameterized `Prisma.sql` predicates spliced directly into Prisma 7 `where` clauses via a paired `$extends` query extension and `SqlDriverAdapter` wrapper — with zero changes to Prisma's generated `WhereInput` types.
 
-Splice parameterized `Prisma.sql` predicates directly into Prisma 7 `where` clauses via `SqlDriverAdapter` — supporting **PostgreSQL**, **MySQL / MariaDB**, and **SQLite / libSQL** with one line of setup, zero `$extends` ordering rules, zero `WhereInput` type changes, and zero ID-list memory blowup.
+Supports **PostgreSQL** (`@prisma/adapter-pg`), **MySQL / MariaDB** (`@prisma/adapter-mariadb`), and **SQLite / libSQL** (`@prisma/adapter-libsql`). Provider is inferred automatically from `factory.provider`.
 
-## Why
-
-Prisma 7’s `where` cannot express cross-column arithmetic (`endsAt > startsAt + interval '2 days'`), regex (`~*`, `REGEXP_LIKE`), correlated `EXISTS` / `OFFSET` semi-joins, or provider-specific JSON/array operators without abandoning Prisma for `$queryRaw`.
-
-`@inixiative/prisma-raw-where` bridges that gap cleanly:
-
-- Uses Prisma’s own `Prisma.sql` / `Prisma.join` / `Prisma.raw` tagged templates.
-- Interpolates the exported `self` symbol wherever the current model’s SQL table qualifier belongs (`"public"."Event"`, `` `app`.`Event` ``, `` `t0` ``), and `identifier('col')` for provider-safe identifier quoting (`"col"` on Postgres/SQLite, `` `col` `` on MySQL).
-- One-line setup: wrap your `PrismaPg`, `PrismaMariaDb`, `PrismaLibSql`, or `PrismaBetterSqlite3` adapter with `createRawWhereAdapter(...)`. The provider is inferred automatically per adapter from `factory.provider` — mixed-provider processes stay isolated with zero global provider config.
-- Returns a standard `{ id: { equals: string } }` leaf — works natively at root, `AND`, `OR`, `NOT`, `some`, `every`, `none`, `is`, `isNot`, `include.where`, `_count`, `count`, `aggregate`, `groupBy`, `findUnique`, `update`, `updateMany`, `delete`, and `deleteMany`.
-- Fails closed at the adapter: any unspliced sentinel reaching `queryRaw` / `executeRaw` (including forged user input, mismatched anchor columns, or `UPDATE SET` / `VALUES` clauses) throws before touching the database, and spliced sentinels are scrubbed or removed from wire arguments so live tokens never appear in DB logs.
-
-## Quick Start
+## Quick start
 
 ```ts
 import { PrismaPg } from '@prisma/adapter-pg';
-import {
-  createRawWhereAdapter,
-  defineRawWherePredicate,
-  identifier,
-  rawWhere,
-  self,
-} from '@inixiative/prisma-raw-where';
+import { column, fingerprintRawWhereLeaves, rawWhere, withRawWhere } from '@inixiative/prisma-raw-where';
 import { Prisma, PrismaClient } from './generated/client';
 
-// 1. Wrap your Prisma 7 driver adapter once at client creation (PrismaPg, PrismaMariaDb, PrismaLibSql, PrismaBetterSqlite3)
-const adapter = createRawWhereAdapter(new PrismaPg({ connectionString }));
-const prisma = new PrismaClient({ adapter });
-
-// 2. Use directly inside any Prisma `where`
-const rows = await prisma.event.findMany({
-  where: {
-    organizationId,
-    AND: [
-      rawWhere(Prisma.sql`${self}.${identifier('spent')} > ${self}.${identifier('budget')}`),
-    ],
-    tasks: {
-      every: rawWhere(Prisma.sql`${self}.${identifier('dueAt')} > ${new Date('2026-10-01T00:00:00Z')}`),
-    },
-  },
-  take: 20,
-});
-
-// 3. Or declare named, reusable predicates
-const overBudgetBy = defineRawWherePredicate(
-  'overBudgetBy',
-  ({ margin }: { margin: number }) =>
-    Prisma.sql`${self}.${identifier('spent')} > ${self}.${identifier('budget')} + ${margin}`,
+const prisma = withRawWhere(
+  new PrismaPg({ connectionString: process.env.DATABASE_URL }),
+  (adapter) => new PrismaClient({ adapter }),
 );
+
+// Column-to-column comparison, pg_trgm, JSONB, arrays, custom SQL — all parameterized:
+const overBudget = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
+
+const [items, total] = await Promise.all([
+  prisma.event.findMany({ where: { AND: [{ status: 'active' }, overBudget] } }),
+  prisma.event.count({ where: { AND: [{ status: 'active' }, overBudget] } }),
+]);
 ```
 
-## Notes & Sharp Edges
+## How it works
 
-- **Prisma version & supported providers:** Targets Prisma 7 (`@prisma/client` `>=7.0.0 <8.0.0`) with **PostgreSQL** (`@prisma/adapter-pg`), **MySQL / MariaDB** (`@prisma/adapter-mariadb`), and **SQLite / libSQL** (`@prisma/adapter-libsql`, `@prisma/adapter-better-sqlite3`). Unsupported providers (such as `sqlserver`) are rejected immediately by `createRawWhereAdapter`.
-- **Always wrap your adapter (per-client + provider-aware capability):** Because Prisma 7 clones `args` before `$extends` hooks run, splicing happens solely at `SqlDriverAdapter`. A standalone `rawWhere()` leaf is a plain `{ [anchorField]: { equals: '__prw_sentinel_...' } }` object — on its own it cannot prevent a caller from passing it to an unwrapped `PrismaClient` (or a client for a different SQL provider) in the same process, where an unwrapped client would treat the sentinel as a literal string (0 rows in positive `WHERE`, **all rows under `NOT`/`every`**). Query executors should verify `isRawWhereClient(client, 'postgres' | 'mysql' | 'sqlite')` (which checks the client's backing adapter and provider across base, `$extends`, and `$transaction` clients) before materializing leaves, and do not persist serialized leaves across processes (leaves are reclaimed via `FinalizationRegistry` once dropped, after an in-flight retention window).
-- **Cursor & cache hashing (`rawWhereFingerprint`):** Wire sentinels use a fresh `randomUUID()` per call so user input can never forge a registered predicate. When hashing a Prisma `where` for cursor pagination or cache keys, pass a replacer using `rawWhereFingerprint(value)` — identical SQL + bound values produce identical SHA-256 digests across requests while distinct bound values hash differently.
-- **Two-valued logic & full index scans:** In positive `WHERE` positions, spliced predicates stay bare so databases keep full B-tree, GIN (`@>`, `&&`), `EXISTS` semi-join, and `UNION IN` index plans (verified via `EXPLAIN` on Postgres). When a predicate sits under a boolean `NOT` (`NOT`, `every`, `isNot`), it is automatically wrapped as `((<sql>) IS TRUE)` on Postgres/MySQL and `COALESCE((<sql>), 0)` on SQLite (avoiding SQLite's quirk where a column named `true` shadows the `TRUE` keyword) so SQL `NULL` behaves deterministically.
-- **Non-`id` or `@map`ped anchor columns:** Pass `{ anchorField: 'code', anchorColumn: 'item_code' }` when the model uses a non-`id` non-null `String` column.
-- **Provider parameter rules:**
-  - **Arrays (`arity: 'list'`):** Supported on PostgreSQL (`= ANY(${ids})`, `&& ${tags}`). Rejected on MySQL and SQLite — use `Prisma.join(...)` for `IN (...)` or `JSON.stringify(...)` for JSON arrays.
-  - **JSON:** Plain objects serialize as JSON (`${{ tier: 'gold' }}::jsonb` on Postgres; `CAST(${{ tier: 'gold' }} AS JSON)` on MySQL).
-  - **`Date`:** Encoded with `scalarType: 'string'` (UTC ISO-8601) on Postgres so non-UTC `TimeZone` sessions parse `timestamptz` cleanly, and `scalarType: 'datetime'` on MySQL and SQLite so each adapter emits its native wire format (including SQLite's `iso8601` `+00:00` and `unixepoch-ms` formats).
-  - **SQLite `Decimal` & `BigInt`:** `Decimal` parameters are refused on SQLite because Prisma's SQLite adapters convert decimals via lossy `parseFloat` (pass an explicit `number` or `string` instead). `BigInt` parameters on SQLite must fit within signed 64-bit integer range.
-  - **Untyped `NULL`s:** SQL `col = ${null}` evaluates to `UNKNOWN`, not `col IS NULL`; on Postgres, untyped `${null}` in expressions like `${null} IS NULL` requires an explicit cast (`${null}::text IS NULL`).
-- **Subqueries & scoping extensions:** Root scoping extensions (such as soft-delete) compose around the spliced predicate automatically, but subqueries inside your SQL fragment read raw tables directly — include any soft-delete or tenant predicates inside subqueries as needed.
+1. **`rawWhere(Prisma.sql\`...\`, options?)`** freezes your SQL template and returns a reusable `where` leaf whose leaf filter throws `RawWhereError('unwrapped_client')` if serialized outside a `withRawWhere` client.
+2. **`withRawWhere(factory, createClient)`** pairs a `$extends` query hook with a `Proxy` around `factory` (verifying at construction that `createClient` attached the wrapped adapter) sharing one client-private per-operation capability map:
+   - Before each Prisma operation, the extension lowers each leaf into `{ equals: '<ephemeral-uuid-capability>' }` (rejecting reserved `__prw_cap_<uuid>` strings in ordinary arguments).
+   - The adapter proxy rewrites that anchor comparison in a single left-to-right pass, substituting the real table qualifier/alias Prisma generated (`"public"."Event"`, `"t1"`, `` `Event` ``, `j0`), rendering `column('x')` / `self` / `identifier('x')`, adapting parameters per dialect, and wrapping negated positions (`NOT`, `every`, `isNot`) in `IS TRUE` (Postgres/MySQL) or `COALESCE(..., 0)` (SQLite) for 2-valued NULL safety while keeping positive `WHERE` predicates directly indexable (B-tree, GIN JSONB, `gin_trgm_ops`).
+   - In `finally` (and on array-form `$transaction([...])` settlement), ephemeral capabilities are revoked immediately.
+3. **Plain clients fail closed automatically:** passing a `rawWhere` leaf to an unwrapped `PrismaClient` in the same process throws before any SQL is generated.
+4. **Deterministic hashing:** `rawWhereFingerprint(leaf)` and `fingerprintRawWhereLeaves(where)` produce deterministic SHA-256 digests for cursor/cache keys without weakening ephemeral random wire capabilities.
 
-## Development
+## API
 
-```bash
-bun run check   # generate PG/SQLite/MySQL fixtures + typecheck + biome lint + unit & live DB integration tests
-bun run build   # bundle ESM/CJS + types via tsup
-```
+- `withRawWhere(factory, createClient)` — configure a Prisma 7 client with paired adapter + extension support.
+- `isRawWhereClient(client, provider?)` — check whether a wrapped, further `$extends`, or interactive `$transaction` client was configured via `withRawWhere`.
+- `rawWhere(fragment, options?)` — wrap a parameterized `Prisma.sql` predicate (`anchorField` defaults to `'id'`; `anchorColumn` defaults to `anchorField`; optional diagnostic `name`).
+- `defineRawWherePredicate(name, build, options?)` — declare a named reusable predicate builder.
+- `column(name)` — shorthand for `${self}.${identifier(name)}` (current-model column quoted for the active provider).
+- `self` — table-qualifier marker symbol for the current model.
+- `identifier(name)` — standalone provider-quoted SQL identifier.
+- `isRawWhereLeaf(value)` — type guard for a `rawWhere` leaf or its leaf filter.
+- `rawWhereFingerprint(value)` — deterministic SHA-256 digest of a leaf or leaf filter.
+- `fingerprintRawWhereLeaves(value)` — recursively replace all leaves in an arbitrary `where` tree with unambiguous `{ __rawWhere: '<sha256>' }` markers.
+- `RawWhereError` — typed error with `code` (`empty_fragment`, `invalid_fragment`, `invalid_options`, `invalid_value`, `pattern_mismatch`, `unspliced_capability`, `unsupported_provider`, `unwrapped_client`).
 
-## License
+## Notes & limitations
 
-MIT
+- **Compose via `AND: [...]`, never object spread:** a leaf is keyed by its `anchorField` (default `'id'`). Spreading two leaves (`{ ...scopeLeaf, ...filterLeaf }`) or spreading a leaf alongside `{ id: ... }` silently overwrites that key; always combine predicates in `AND: [...]`.
+- **Extension stacking order:** Prisma executes the first-applied `$extends` callback outermost. Apply any extension that injects `rawWhere` leaves (e.g., row-level scope or soft-delete extensions) **inside `createClient`** before `withRawWhere` attaches its lowering extension. Extensions applied *after* `withRawWhere` run after lowering; any leaf they inject will fail closed with `unwrapped_client`.
+- **Trusted SQL & identifiers:** static SQL chunks (`Prisma.sql` / `Prisma.raw`) and `column()` / `identifier()` names are trusted SQL structure, not an untrusted SQL sandbox. Interpolate all user values as `${value}` parameters, and select column/identifier names only from application allowlists.
+- **Anchor field:** the target model needs a non-null `String` (or `@db.Uuid`) column as `anchorField` (defaults to `'id'`). The exact 46-character token format `__prw_cap_<uuid>` is reserved.
+- **MySQL session modes:** MySQL lexing assumes standard Prisma/MySQL defaults (backslash escapes enabled, no `ANSI_QUOTES` double-quoted identifiers inside fragments, no `/*! ... */` executable comments inside fragments).
+- **Logging & hashing `where` objects:** calling `JSON.stringify(where)` directly throws `RawWhereError('unwrapped_client')` by design; pass `where` through `fingerprintRawWhereLeaves(where)` first for logging, cache keys, or pagination cursors.
+- **Prisma `relationJoins`:** when using Prisma's `relationJoins` preview feature on nested `include`s, Prisma may project only selected columns into a derived table; use `relationLoadStrategy: 'query'` on queries combining `relationJoins` with custom-column `include.where` raw predicates.
+- **Zero runtime dependencies:** pure TypeScript over `@prisma/driver-adapter-utils` peer types.

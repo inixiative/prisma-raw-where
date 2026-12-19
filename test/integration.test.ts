@@ -1,7 +1,17 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { defineRawWherePredicate, isRawWhereClient, rawWhere, self } from '../src/index';
-import { SENTINEL_PREFIX } from '../src/registry';
+import { activeCapabilityCount } from '../src/client';
+import {
+  column,
+  defineRawWherePredicate,
+  isRawWhereClient,
+  type RawWhereLeaf,
+  rawWhere,
+  self,
+  withRawWhere,
+} from '../src/index';
+import { leafFilterSpec } from '../src/leaf';
+import { CAPABILITY_PREFIX } from '../src/tokens';
 import { Prisma, PrismaClient } from './fixtures/generated/client';
 import { startTestHarness } from './fixtures/harness';
 
@@ -39,9 +49,8 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
       expect(ids(rows)).toEqual(['ev-1', 'ev-4']);
     });
 
-    test('nested Prisma.sql composition, Prisma.join, and col() helper', async () => {
-      const col = (name: string) => Prisma.sql`${self}.${Prisma.raw(`"${name}"`)}`;
-      const budgetGap = Prisma.sql`${col('budget')} - ${col('spent')}`;
+    test('nested Prisma.sql composition, Prisma.join, and column() helper', async () => {
+      const budgetGap = Prisma.sql`${column('budget')} - ${column('spent')}`;
       const statuses = ['active', 'archived'];
 
       // ev-1: 1000 - 250.5 = 749.5 (> 100), active
@@ -52,7 +61,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
           deletedAt: null,
           AND: [
             rawWhere(
-              Prisma.sql`${budgetGap} > ${new Prisma.Decimal('100.00')} AND ${col('status')}::text IN (${Prisma.join(statuses)})`,
+              Prisma.sql`${budgetGap} > ${new Prisma.Decimal('100.00')} AND ${column('status')}::text IN (${Prisma.join(statuses)})`,
             ),
           ],
         },
@@ -478,7 +487,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
   });
 
   describe('schema edge cases: @db.Uuid, @@map/@map anchor, non-public schema, softDeleteScope', () => {
-    test('@db.Uuid primary key splices cleanly with text sentinel', async () => {
+    test('@db.Uuid primary key splices cleanly with text capability', async () => {
       const rows = await harness.prisma.uuidRecord.findMany({
         where: rawWhere(Prisma.sql`${self}."score" > ${self}."cap"`),
         select: { id: true, label: true },
@@ -536,7 +545,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
     });
 
     test('handles >10 parameters without $1 colliding with $10/$11 and nested-write where', async () => {
-      // Force >10 SQL parameters before and after the sentinel so $1 vs $10/$11 is exercised.
+      // Force >10 SQL parameters before and after the capability so $1 vs $10/$11 is exercised.
       const rows = await harness.prisma.event.findMany({
         where: {
           id: { in: ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'x1', 'x2', 'x3', 'x4', 'x5'] },
@@ -636,8 +645,8 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
       expect(ids(rows)).toEqual(['ev-2']);
     });
 
-    test('forged sentinel prefix in user input throws unspliced_sentinel (including under NOT and arrays)', async () => {
-      const forged = `${SENTINEL_PREFIX}attacker-forged`;
+    test('forged UUID capability throws unspliced_capability while ordinary __prw_cap_ text passes through', async () => {
+      const forged = `${CAPABILITY_PREFIX}11111111-2222-4333-8444-555555555555`;
 
       for (const run of [
         () => harness.prisma.event.findMany({ where: { id: forged } }),
@@ -645,7 +654,153 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         () => harness.prisma.event.findMany({ where: { title: forged } }),
         () => harness.prisma.event.findMany({ where: { id: { in: [forged] } } }),
       ]) {
-        await expect(exec(run())).rejects.toThrow(/unspliced|sentinel/i);
+        await expect(exec(run())).rejects.toThrow(/unspliced|reserved rawWhere|capability/i);
+      }
+
+      // Ordinary user text starting with __prw_cap_ (not a full UUID) is allowed.
+      const ordinary = await harness.prisma.event.findMany({
+        where: { title: `${CAPABILITY_PREFIX}docs` },
+        select: { id: true },
+      });
+      expect(ordinary).toEqual([]);
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+    });
+
+    test('capability cleanup on mid-walk error and failed batch $transaction (both lowerArgs error and Prisma validation error)', async () => {
+      const leaf = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
+      const forged = `${CAPABILITY_PREFIX}11111111-2222-4333-8444-555555555555`;
+
+      // Mid-walk lowerArgs error after minting leaf 1
+      await expect(
+        exec(harness.prisma.event.findMany({ where: { AND: [leaf, { title: forged }] } })),
+      ).rejects.toThrow();
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+
+      // Failed batch $transaction: sibling fails in lowerArgs
+      await expect(
+        harness.prisma.$transaction([
+          harness.prisma.event.findMany({ where: leaf, select: { id: true } }),
+          harness.prisma.event.findMany({ where: { title: forged }, select: { id: true } }),
+        ]),
+      ).rejects.toThrow();
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+
+      // Failed batch $transaction: sibling fails Prisma select+include validation
+      await expect(
+        harness.prisma.$transaction([
+          harness.prisma.event.findMany({ where: leaf, select: { id: true } }),
+          (harness.prisma.event.findMany as unknown as (args: Record<string, unknown>) => never)({
+            select: { id: true },
+            include: { tasks: true },
+          }),
+        ]),
+      ).rejects.toThrow();
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+    });
+
+    test('rejects leaves placed in JSON mutation data and negated JSON equals before SQL executes', async () => {
+      const leaf = rawWhere(Prisma.sql`1 = 1`);
+
+      await expect(
+        exec(
+          harness.prisma.event.updateMany({
+            where: { id: 'ev-1' },
+            data: { meta: leaf as unknown as Prisma.InputJsonValue },
+          }),
+        ),
+      ).rejects.toThrow(/embeds an active rawWhere capability/i);
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+
+      await expect(
+        exec(
+          harness.prisma.event.deleteMany({
+            where: {
+              NOT: {
+                meta: {
+                  equals: leaf as unknown as Prisma.InputJsonValue,
+                },
+              },
+            },
+          }),
+        ),
+      ).rejects.toThrow(/embeds an active rawWhere capability/i);
+      expect(activeCapabilityCount(harness.prisma)).toBe(0);
+
+      // Confirm zero rows were modified or deleted
+      const count = await harness.prisma.event.count();
+      expect(count).toBe(5);
+    });
+
+    test('captured base client fails isRawWhereClient, and extension stacking order works when leaf-injecting extension runs inside createClient', async () => {
+      let capturedBase: PrismaClient | undefined;
+      const injectOverBudget = Prisma.defineExtension({
+        name: 'inject-over-budget',
+        query: {
+          event: {
+            findMany({ args, query }) {
+              return query({
+                ...args,
+                where: {
+                  AND: [
+                    ...(args.where ? [args.where] : []),
+                    rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`),
+                  ],
+                },
+              });
+            },
+          },
+        },
+      });
+
+      const secondHarness = await startTestHarness();
+      // Disconnect secondHarness's own client so PGLiteSocketServer's single socket is free for innerFirst.
+      await secondHarness.prisma.$disconnect();
+      const innerFirst = withRawWhere(
+        new PrismaPg({ connectionString: secondHarness.connectionString, max: 1 }),
+        (adapter) => {
+          capturedBase = new PrismaClient({ adapter });
+          return capturedBase.$extends(injectOverBudget);
+        },
+      );
+
+      try {
+        expect(isRawWhereClient(capturedBase)).toBe(false);
+        expect(isRawWhereClient(innerFirst, 'postgres')).toBe(true);
+
+        // Extension applied INSIDE createClient runs before withRawWhere lowers leaves -> succeeds!
+        const rows = await innerFirst.event.findMany({ select: { id: true } });
+        expect(ids(rows)).toEqual(['ev-2']);
+        expect(activeCapabilityCount(innerFirst)).toBe(0);
+
+        // Extension applied AFTER withRawWhere injects a leaf too late -> fails closed!
+        const afterExt = harness.prisma.$extends(injectOverBudget);
+        await expect(exec(afterExt.event.findMany({ select: { id: true } }))).rejects.toThrow(
+          /rawWhere leaf cannot be serialized/,
+        );
+      } finally {
+        await capturedBase?.$disconnect();
+        await secondHarness.close();
+      }
+    });
+
+    test('reuses one leaf concurrently across two wrapped clients and interactive transactions with zero leaks', async () => {
+      const secondHarness = await startTestHarness();
+      try {
+        const overBudget = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
+        const [a, b, c] = await Promise.all([
+          harness.prisma.event.findMany({ where: overBudget, select: { id: true } }),
+          secondHarness.prisma.event.findMany({ where: overBudget, select: { id: true } }),
+          secondHarness.prisma.$transaction((tx) =>
+            tx.event.findMany({ where: overBudget, select: { id: true } }),
+          ),
+        ]);
+        expect(ids(a)).toEqual(['ev-2']);
+        expect(ids(b)).toEqual(['ev-2']);
+        expect(ids(c)).toEqual(['ev-2']);
+        expect(activeCapabilityCount(harness.prisma)).toBe(0);
+        expect(activeCapabilityCount(secondHarness.prisma)).toBe(0);
+      } finally {
+        await secondHarness.close();
       }
     });
 
@@ -655,7 +810,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         anchorColumn: 'wrong_column',
       });
       await expect(exec(harness.prisma.event.findMany({ where: wrongCol }))).rejects.toThrow(
-        /expected predicate matching/i,
+        /expected anchor column 'wrong_column'/i,
       );
 
       await expect(
@@ -663,7 +818,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
           await tx.event.update({ where: { id: 'ev-1' }, data: { title: 'Should Rollback' } });
           await tx.event.findMany({ where: wrongCol });
         }),
-      ).rejects.toThrow(/expected predicate matching/i);
+      ).rejects.toThrow(/expected anchor column 'wrong_column'/i);
 
       const ev1 = await harness.prisma.event.findUnique({
         where: { id: 'ev-1' },
@@ -672,9 +827,9 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
       expect(ev1?.title).toBe('Launch');
     });
 
-    test('isRawWhereClient distinguishes wrapped Client A (base, $extends, $transaction) from plain Client B in the same process', async () => {
+    test('isRawWhereClient distinguishes wrapped Client A from plain Client B, and plain Client B fails closed before SQL', async () => {
       const plainClientB = new PrismaClient({
-        adapter: new PrismaPg({ connectionString: 'postgresql://postgres@localhost/unused' }),
+        adapter: new PrismaPg({ connectionString: harness.connectionString, max: 1 }),
       });
       const extendedA = harness.prisma.$extends({
         name: 'scope',
@@ -690,10 +845,16 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
       expect(isRawWhereClient(plainClientB)).toBe(false);
       expect(isRawWhereClient(extendedB)).toBe(false);
 
+      const overBudget = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
+      await expect(exec(plainClientB.event.findMany({ where: overBudget }))).rejects.toThrow();
+      await expect(
+        exec(plainClientB.event.findMany({ where: { NOT: overBudget } })),
+      ).rejects.toThrow();
+
       await extendedA.$transaction(async (tx) => {
         expect(isRawWhereClient(tx)).toBe(true);
         const found = await tx.event.findMany({
-          where: rawWhere(Prisma.sql`${self}."spent" > ${self}."budget"`),
+          where: overBudget,
           select: { id: true },
         });
         expect(ids(found)).toEqual(['ev-2']);
@@ -706,7 +867,8 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
   describe('Postgres query planner index preservation (EXPLAIN)', () => {
     test('positive rawWhere predicates preserve B-tree, GIN JSONB, GIN array, EXISTS, and UNION IN index scans', async () => {
       const { PGlite } = await import('@electric-sql/pglite');
-      const { spliceQuery } = await import('../src/splice');
+      const { postgresDialect } = await import('../src/dialects/postgres');
+      const { rewriteQuery } = await import('../src/rewrite');
 
       const benchDb = new PGlite();
       try {
@@ -743,18 +905,22 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
           ANALYZE "Task";
         `);
 
-        const planFor = async (leaf: { readonly id: { readonly equals: string } }) => {
-          const spliced = spliceQuery(
+        const planFor = async (leaf: RawWhereLeaf) => {
+          const spec = leafFilterSpec(leaf.id);
+          if (!spec) throw new Error('expected rawWhere spec');
+          const cap = `${CAPABILITY_PREFIX}00000000-0000-4000-8000-000000000099`;
+          const rewritten = rewriteQuery(
             {
               sql: 'SELECT "public"."Event"."id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-              args: [leaf.id.equals],
+              args: [cap],
               argTypes: [{ arity: 'scalar', scalarType: 'string' }],
             },
-            'postgres',
+            new Map([[cap, spec]]),
+            postgresDialect,
           );
           const res = await benchDb.query<{ 'QUERY PLAN': string }>(
-            `EXPLAIN (COSTS OFF) ${spliced.sql}`,
-            spliced.args,
+            `EXPLAIN (COSTS OFF) ${rewritten.sql}`,
+            rewritten.args,
           );
           return res.rows.map((r) => r['QUERY PLAN']).join('\n');
         };

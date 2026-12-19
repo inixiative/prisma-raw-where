@@ -1,40 +1,69 @@
 import { describe, expect, test } from 'bun:test';
 import type {
+  ArgType,
   SqlDriverAdapter,
   SqlDriverAdapterFactory,
-  SqlMigrationAwareDriverAdapterFactory,
   SqlQuery,
-  Transaction,
 } from '@prisma/driver-adapter-utils';
+import { activeCapabilityCount } from '../src/client';
+import { dialectForProviderOrThrow } from '../src/dialects';
 import {
-  createRawWhereAdapter,
+  column,
   defineRawWherePredicate,
+  fingerprintRawWhereLeaves,
   identifier,
   isRawWhereClient,
   isRawWhereLeaf,
   RawWhereError,
   type RawWhereErrorCode,
+  type RawWhereProvider,
   rawWhere,
   rawWhereFingerprint,
   self,
+  withRawWhere,
 } from '../src/index';
-import { rawWhereSpecForSentinel, SENTINEL_PREFIX } from '../src/registry';
-import { spliceQuery } from '../src/splice';
-import { analyzeSqlPosition } from '../src/sqlScan';
+import { leafFilterSpec } from '../src/leaf';
+import { rewriteQuery } from '../src/rewrite';
+import { CAPABILITY_PREFIX } from '../src/tokens';
+import type { RawWhereSpec } from '../src/types';
 import { Prisma } from './fixtures/generated/client';
 
-const expectRawWhereError = (fn: () => unknown, code: RawWhereErrorCode): void => {
+const STRING_TYPE: ArgType = { arity: 'scalar', scalarType: 'string' };
+const INT_TYPE: ArgType = { arity: 'scalar', scalarType: 'int' };
+
+const cap = (id: string) => `${CAPABILITY_PREFIX}00000000-0000-4000-8000-${id.padStart(12, '0')}`;
+
+const specOf = (leaf: Record<string, unknown>): RawWhereSpec => {
+  const inner = Object.values(leaf)[0];
+  const spec = leafFilterSpec(inner);
+  if (!spec) throw new Error('expected rawWhere leaf');
+  return spec;
+};
+
+const rewrite = (
+  query: SqlQuery,
+  leaves: Record<string, Record<string, unknown>>,
+  provider: RawWhereProvider = 'postgres',
+): SqlQuery => {
+  const active = new Map<string, RawWhereSpec>();
+  for (const [key, leaf] of Object.entries(leaves)) {
+    active.set(key, specOf(leaf));
+  }
+  return rewriteQuery(query, active, dialectForProviderOrThrow(provider));
+};
+
+const expectRawWhereError = (fn: () => unknown, code: RawWhereErrorCode): RawWhereError => {
   try {
     fn();
   } catch (error) {
     expect(error).toBeInstanceOf(RawWhereError);
     expect((error as RawWhereError).code).toBe(code);
-    return;
+    return error as RawWhereError;
   }
-  throw new Error(`Expected RawWhereError('${code}'), but nothing threw`);
+  throw new Error(`Expected RawWhereError(${code}) but function succeeded`);
 };
 
-describe('rawWhere validation and normalization', () => {
+describe('rawWhere validation, normalization, and leaf identity', () => {
   test('rejects Prisma.empty and whitespace-only SQL fragments', () => {
     expectRawWhereError(() => rawWhere(Prisma.empty), 'empty_fragment');
     expectRawWhereError(() => rawWhere(Prisma.sql`   \n\t  `), 'empty_fragment');
@@ -42,1169 +71,859 @@ describe('rawWhere validation and normalization', () => {
 
   test('rejects malformed fragments and invalid options', () => {
     expectRawWhereError(() => rawWhere(null as never), 'invalid_fragment');
-    expectRawWhereError(() => rawWhere({ strings: ['a', 'b'], values: [] }), 'invalid_fragment');
     expectRawWhereError(
-      () => rawWhere({ strings: [123 as never], values: [] }),
+      () => rawWhere({ strings: ['a'], values: [1] } as never),
       'invalid_fragment',
     );
     expectRawWhereError(
-      () => rawWhere(Prisma.sql`${self}."a" = 1`, { anchorField: '' }),
-      'invalid_options',
+      () => rawWhere({ strings: [123 as never], values: [] } as never),
+      'invalid_fragment',
     );
     expectRawWhereError(
-      () => rawWhere(Prisma.sql`${self}."a" = 1`, { anchorColumn: '  ' }),
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorField: '  ' }),
       'invalid_options',
     );
+    expectRawWhereError(() => rawWhere(Prisma.sql`1 = 1`, { anchorColumn: '' }), 'invalid_options');
     expectRawWhereError(
-      () => defineRawWherePredicate('', () => Prisma.sql`true`),
-      'invalid_options',
-    );
-    expectRawWhereError(
-      () =>
-        defineRawWherePredicate('bad', () => Prisma.sql`true`, {
-          anchorField: '   ' as never,
-        }),
+      () => defineRawWherePredicate('  ', () => Prisma.sql`1 = 1`),
       'invalid_options',
     );
   });
 
-  test('rejects undefined, sparse arrays, non-finite numbers/Decimals, symbols, functions, Invalid Date, circular/BigInt/toPostgres objects', () => {
-    const sparse = new Array<number>(3);
-    sparse[0] = 1;
-    sparse[2] = 3;
-
+  test('rejects undefined, sparse arrays, non-finite numbers/Decimals, symbols, functions, Invalid Date, circular/toPostgres objects', () => {
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${undefined}`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${Symbol('other')}`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${() => 1}`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${Number.NaN}`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${Infinity}`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${new Date('not-a-date')}`), 'invalid_value');
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`x = ${new Prisma.Decimal('NaN')}`),
+      'invalid_value',
+    );
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${new Map()}`), 'invalid_value');
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`x = ${{ toPostgres: () => 'bad' }}`),
+      'invalid_value',
+    );
     const circular: Record<string, unknown> = {};
     circular.self = circular;
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ${circular}`), 'invalid_value');
 
-    const cases: Array<() => unknown> = [
-      () => rawWhere(Prisma.sql`${self}."a" = ${undefined}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${Symbol('other')}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${() => 1}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${new Date('not-a-date')}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${Number.NaN}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${Number.POSITIVE_INFINITY}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${Number.NEGATIVE_INFINITY}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${new Prisma.Decimal(Number.NaN)}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${new Prisma.Decimal(Number.POSITIVE_INFINITY)}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ANY(${[self]})`),
-      () => rawWhere(Prisma.sql`${self}."a" = ANY(${[[1, 2]]})`),
-      () => rawWhere(Prisma.sql`${self}."a" = ANY(${[undefined]})`),
-      () => rawWhere(Prisma.sql`${self}."a" = ANY(${sparse})`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${new Map()}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${/abc/}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${circular}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${{ n: 1n }}`),
-      () => rawWhere(Prisma.sql`${self}."a" = ${{ toPostgres: () => '1; DROP TABLE x' }}`),
-    ];
-
-    for (const run of cases) {
-      expectRawWhereError(run, 'invalid_value');
-    }
+    const sparse = new Array(2);
+    sparse[0] = 'a';
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${sparse})`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[self]})`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[column('a')]})`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[identifier('a')]})`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[['nested']]})`), 'invalid_value');
   });
 
   test('snapshots strings, values, DataView bytes, and plain objects immutably', () => {
-    const mutableStrings = ['', '."a" = ', ' AND ', '."b" = ', ' AND ', '."c" = ', ''];
-    const buffer = new ArrayBuffer(4);
-    const dataView = new DataView(buffer);
-    dataView.setUint8(0, 42);
-    const plainObj = { tier: 'gold' };
-    const mutableValues: unknown[] = [self, [1, 2], self, dataView, self, plainObj];
+    const bytes = new Uint8Array([1, 2, 3]);
+    const view = new DataView(bytes.buffer, 1, 2);
+    const obj = { tier: 'gold' };
+    const strings = ['a = ', ' AND b = ', ''];
+    const values: unknown[] = [view, obj];
+    const leaf = rawWhere({ strings, values });
 
-    const leaf = rawWhere({ strings: mutableStrings, values: mutableValues });
-    mutableStrings[1] = '."mutated" = ';
-    mutableValues[1] = [9, 9];
-    dataView.setUint8(0, 99);
-    plainObj.tier = 'hacked';
+    bytes[1] = 99;
+    obj.tier = 'mutated';
+    strings[0] = 'mutated';
+    values[0] = 'mutated';
 
-    const spec = rawWhereSpecForSentinel(leaf.id.equals);
-    if (!spec) throw new Error('expected spec');
-    expect(spec.strings[1]).toBe('."a" = ');
-    expect(spec.params[1]).toMatchObject({ kind: 'value', value: [1, 2] });
-    expect(spec.params[3]).toEqual({
+    const spec = specOf(leaf);
+    expect(spec.strings).toEqual(['a = ', ' AND b = ', '']);
+    expect(spec.params[0]).toEqual({
       kind: 'value',
-      value: new Uint8Array([42, 0, 0, 0]),
+      value: new Uint8Array([2, 3]),
       argType: { arity: 'scalar', scalarType: 'bytes' },
     });
-    expect(spec.params[5]).toEqual({
+    expect(spec.params[1]).toEqual({
       kind: 'value',
       value: '{"tier":"gold"}',
       argType: { arity: 'scalar', scalarType: 'json' },
     });
   });
 
-  test('normalizes Date, Decimal, BigInt, Uint8Array, empty/all-null/typed arrays', () => {
-    const bytes = new Uint8Array([1, 2, 3]);
-    const dates = [new Date('2026-10-05T10:00:00Z')];
-    const decimals = [new Prisma.Decimal('12.34')];
-    const bigints = [9007199254740993n];
-
+  test('normalizes Date, Decimal, BigInt, Uint8Array, empty/all-null/typed arrays, column, self, identifier', () => {
     const leaf = rawWhere(
-      Prisma.sql`${self}."d" = ${new Date('2026-10-05T10:00:00Z')} AND ${self}."dec" = ${new Prisma.Decimal('12.34')} AND ${self}."big" = ${9007199254740993n} AND ${self}."bin" = ${bytes} AND ${self}."e" = ${[]} AND ${self}."n" = ${[null, null]} AND ${self}."da" = ${dates} AND ${self}."dca" = ${decimals} AND ${self}."ba" = ${bigints}`,
+      Prisma.sql`${column('a')} = ${new Date('2026-01-02T03:04:05.000Z')} AND ${self}.${identifier('b')} = ${new Prisma.Decimal('12.34')} AND c = ${42n} AND d = ${true} AND e = ${3.5} AND f = ${null} AND g = ${[]} AND h = ${[null]} AND i = ${[1, null, 2]}`,
     );
-    bytes[0] = 99;
-
-    const spec = rawWhereSpecForSentinel(leaf.id.equals);
-    if (!spec) throw new Error('expected spec');
-    expect(spec.params[1]).toEqual({
-      kind: 'value',
-      value: '2026-10-05T10:00:00.000Z',
-      argType: { arity: 'scalar', scalarType: 'datetime' },
-    });
-    expect(spec.params[3]).toEqual({
-      kind: 'value',
-      value: '12.34',
-      argType: { arity: 'scalar', scalarType: 'decimal' },
-    });
-    expect(spec.params[5]).toEqual({
-      kind: 'value',
-      value: '9007199254740993',
-      argType: { arity: 'scalar', scalarType: 'bigint' },
-    });
-    expect(spec.params[7]).toEqual({
-      kind: 'value',
-      value: new Uint8Array([1, 2, 3]),
-      argType: { arity: 'scalar', scalarType: 'bytes' },
-    });
-    expect(spec.params[9]).toEqual({
-      kind: 'value',
-      value: [],
-      argType: { arity: 'list', scalarType: 'string' },
-    });
-    expect(spec.params[11]).toEqual({
-      kind: 'value',
-      value: [null, null],
-      argType: { arity: 'list', scalarType: 'string' },
-    });
-    expect(spec.params[13]).toEqual({
-      kind: 'value',
-      value: ['2026-10-05T10:00:00.000Z'],
-      argType: { arity: 'list', scalarType: 'datetime' },
-    });
-    expect(spec.params[15]).toEqual({
-      kind: 'value',
-      value: ['12.34'],
-      argType: { arity: 'list', scalarType: 'decimal' },
-    });
-    expect(spec.params[17]).toEqual({
-      kind: 'value',
-      value: ['9007199254740993'],
-      argType: { arity: 'list', scalarType: 'bigint' },
-    });
+    const spec = specOf(leaf);
+    expect(spec.params.map((p) => p.kind)).toEqual([
+      'column',
+      'value',
+      'self',
+      'identifier',
+      'value',
+      'value',
+      'value',
+      'value',
+      'value',
+      'value',
+      'value',
+      'value',
+    ]);
+    const types = spec.params
+      .filter((p) => p.kind === 'value')
+      .map((p) => (p.kind === 'value' ? `${p.argType.arity}:${p.argType.scalarType}` : ''));
+    expect(types).toEqual([
+      'scalar:datetime',
+      'scalar:decimal',
+      'scalar:bigint',
+      'scalar:boolean',
+      'scalar:float',
+      'scalar:string',
+      'list:string',
+      'list:string',
+      'list:int',
+    ]);
   });
 
   test('defineRawWherePredicate supports zero-arg custom anchorField and snapshots options', () => {
     const opts = { anchorField: 'code' as const, anchorColumn: 'item_code' };
-    const zeroArg = defineRawWherePredicate(
-      'overLimit',
-      () => Prisma.sql`${self}."item_amount" > ${self}."item_limit"`,
+    const overLimit = defineRawWherePredicate(
+      'over_limit',
+      () => Prisma.sql`${column('item_amount')} > ${column('item_limit')}`,
       opts,
     );
-    (opts as { anchorColumn: string }).anchorColumn = 'mutated_column';
-
-    const leaf = zeroArg();
-    expect(isRawWhereLeaf(leaf)).toBe(true);
-    expect(rawWhereSpecForSentinel(leaf.code.equals)?.anchorColumn).toBe('item_code');
+    (opts as { anchorColumn: string }).anchorColumn = 'mutated';
+    const leaf = overLimit();
+    expect(specOf(leaf).anchorColumn).toBe('item_code');
+    expect(specOf(leaf).name).toBe('over_limit');
   });
 
-  test('isRawWhereLeaf enforces anchorField match and ignores non-leaves', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."a" > 1`);
+  test('isRawWhereLeaf enforces anchorField match, JSON.stringify and .equals access fail closed', () => {
+    const leaf = rawWhere(Prisma.sql`${column('a')} > 1`, { anchorField: 'code' });
     expect(isRawWhereLeaf(leaf)).toBe(true);
-    expect(isRawWhereLeaf(leaf.id)).toBe(true);
-    expect(isRawWhereLeaf({ wrongField: leaf.id })).toBe(false);
-    expect(isRawWhereLeaf({ id: { equals: 'abc' } })).toBe(false);
-    expect(isRawWhereLeaf({ id: { equals: `${SENTINEL_PREFIX}forged` } })).toBe(false);
+    expect(isRawWhereLeaf(leaf.code)).toBe(true);
+    expect(isRawWhereLeaf({ id: leaf.code })).toBe(false);
+    expect(isRawWhereLeaf({ id: { equals: cap('1') } })).toBe(false);
     expect(isRawWhereLeaf(null)).toBe(false);
-    expect(isRawWhereLeaf('hello')).toBe(false);
+    expectRawWhereError(() => JSON.stringify(leaf), 'unwrapped_client');
+    expectRawWhereError(() => {
+      // @ts-expect-error opaque leaf filters expose no .equals property (TS2339)
+      const extracted = leaf.code.equals;
+      return extracted;
+    }, 'unwrapped_client');
+    expectRawWhereError(() => leaf.code.in, 'unwrapped_client');
   });
 
-  test('leaf is JSON-serializable without leaking raw SQL text or params', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."secret" = ${'super-secret-value'}`);
-    const serialized = JSON.stringify({ where: leaf });
-    expect(serialized).toContain(SENTINEL_PREFIX);
-    expect(serialized).not.toContain('super-secret-value');
-    expect(serialized).not.toContain('secret');
+  test('rejects heterogeneous arrays, unsafe integers, and non-string/null/NUL anchor options; promotes int+float arrays', () => {
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[1, '2']})`), 'invalid_value');
+    expectRawWhereError(() => rawWhere(Prisma.sql`x = ANY(${[1n, true]})`), 'invalid_value');
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`x = ANY(${[new Uint8Array([1]), 'abc']})`),
+      'invalid_value',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`x = ${Number.MAX_SAFE_INTEGER + 1}`),
+      'invalid_value',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorField: 123 as never }),
+      'invalid_options',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorField: null as never }),
+      'invalid_options',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorColumn: null as never }),
+      'invalid_options',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorField: 'id\0bad' }),
+      'invalid_options',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`1 = 1`, { anchorColumn: 'col\0bad' }),
+      'invalid_options',
+    );
+
+    const promoted = rawWhere(Prisma.sql`x = ANY(${[1, 2.5]})`);
+    expect(specOf(promoted).params[0]).toEqual({
+      kind: 'value',
+      value: [1, 2.5],
+      argType: { arity: 'list', scalarType: 'float' },
+    });
   });
 
-  test('rawWhereFingerprint is deterministic across random sentinels and sensitive to SQL, param types, bytes, identifiers, and anchors', () => {
-    const a1 = rawWhere(
-      Prisma.sql`${self}.${identifier('name')} = ${'Alice'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
-      { name: 'first-label' },
-    );
-    const a2 = rawWhere(
-      Prisma.sql`${self}.${identifier('name')} = ${'Alice'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
-      { name: 'second-label' },
-    );
-    expect(a1.id.equals).not.toBe(a2.id.equals);
+  test('rawWhereFingerprint and fingerprintRawWhereLeaves are deterministic, injective, and __proto__-safe', () => {
+    const a = rawWhere(Prisma.sql`${column('name')} <% ${'Phil'}`, { name: 'first' });
+    const b = rawWhere(Prisma.sql`${column('name')} <% ${'Phil'}`, { name: 'second' });
+    const diffTerm = rawWhere(Prisma.sql`${column('name')} <% ${'Other'}`);
+    const diffAnchor = rawWhere(Prisma.sql`${column('name')} <% ${'Phil'}`, {
+      anchorField: 'email',
+    });
+    const withBytes = rawWhere(Prisma.sql`${column('payload')} = ${new Uint8Array([1, 2])}`);
+    const withDiffBytes = rawWhere(Prisma.sql`${column('payload')} = ${new Uint8Array([1, 3])}`);
 
-    const fp1 = rawWhereFingerprint(a1);
-    const fp2 = rawWhereFingerprint(a2);
-    expect(fp1).toMatch(/^[0-9a-f]{64}$/);
-    expect(fp1).toBe(fp2);
-    expect(rawWhereFingerprint(a1.id)).toBe(fp1);
+    const fp = rawWhereFingerprint(a);
+    expect(fp).toBeDefined();
+    expect(rawWhereFingerprint(b)).toBe(fp);
+    expect(rawWhereFingerprint(a.id)).toBe(fp);
+    expect(rawWhereFingerprint(diffTerm)).not.toBe(fp);
+    expect(rawWhereFingerprint(diffAnchor)).not.toBe(fp);
+    expect(rawWhereFingerprint(withBytes)).not.toBe(rawWhereFingerprint(withDiffBytes));
+    expect(rawWhereFingerprint({ id: { equals: cap('1') } })).toBeUndefined();
 
-    const diffVal = rawWhere(
-      Prisma.sql`${self}.${identifier('name')} = ${'Bob'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
+    // Unambiguous marker encoding: user-supplied `{ __rawWhere: fp }` and `{ __rawWhere_esc_*: ... }` cannot collide.
+    expect(fingerprintRawWhereLeaves({ AND: [a, { deletedAt: null }] })).toEqual(
+      fingerprintRawWhereLeaves({ AND: [b, { deletedAt: null }] }),
     );
-    const numOne = rawWhere(Prisma.sql`${self}."x" = ${1}`);
-    const strOne = rawWhere(Prisma.sql`${self}."x" = ${'1'}`);
-    const dateVal = rawWhere(Prisma.sql`${self}."d" = ${new Date('2026-01-01T00:00:00.000Z')}`);
-    const isoStrVal = rawWhere(Prisma.sql`${self}."d" = ${'2026-01-01T00:00:00.000Z'}`);
-    const altAnchorField = rawWhere(Prisma.sql`${self}."x" = ${1}`, { anchorField: 'code' });
-    const altAnchorCol = rawWhere(Prisma.sql`${self}."x" = ${1}`, { anchorColumn: 'record_id' });
-
-    expect(rawWhereFingerprint(diffVal)).not.toBe(fp1);
-    expect(rawWhereFingerprint(numOne)).not.toBe(rawWhereFingerprint(strOne));
-    expect(rawWhereFingerprint(dateVal)).not.toBe(rawWhereFingerprint(isoStrVal));
-    expect(rawWhereFingerprint(altAnchorField)).not.toBe(rawWhereFingerprint(numOne));
-    expect(rawWhereFingerprint(altAnchorCol)).not.toBe(rawWhereFingerprint(numOne));
-
-    expect(rawWhereFingerprint(null)).toBeUndefined();
-    expect(rawWhereFingerprint({ id: { equals: `${SENTINEL_PREFIX}forged` } })).toBeUndefined();
-    expect(rawWhereFingerprint({ other: a1.id })).toBeUndefined();
-
-    const hashWhere = (where: unknown): string =>
-      JSON.stringify(where, (_key, val) => {
-        const fp = rawWhereFingerprint(val);
-        return fp ? { __rawWhereFingerprint: fp } : val;
-      });
-    expect(hashWhere({ organizationId: 'org-1', AND: [a1] })).toBe(
-      hashWhere({ organizationId: 'org-1', AND: [a2] }),
+    expect(fingerprintRawWhereLeaves({ id: a.id })).not.toEqual(
+      fingerprintRawWhereLeaves({ id: { __rawWhere: fp } }),
     );
-    expect(hashWhere({ organizationId: 'org-1', AND: [a1] })).not.toBe(
-      hashWhere({ organizationId: 'org-1', AND: [diffVal] }),
+    expect(fingerprintRawWhereLeaves({ __rawWhere: 'x' })).not.toEqual(
+      fingerprintRawWhereLeaves({ __rawWhere_esc___rawWhere: 'x' }),
     );
+
+    // __proto__ is preserved as an own property instead of mutating output prototype.
+    const withProto = JSON.parse('{"__proto__":{"name":"abc"}}') as Record<string, unknown>;
+    const fpEmpty = JSON.stringify(fingerprintRawWhereLeaves({}));
+    const fpProto = JSON.stringify(fingerprintRawWhereLeaves(withProto));
+    expect(fpProto).not.toBe(fpEmpty);
+    expect(fpProto).toBe('{"__proto__":{"name":"abc"}}');
   });
 });
 
-describe('spliceQuery mechanics and edge cases', () => {
-  test('fast-paths queries with no sentinels without copying', () => {
+describe('rewriteQuery single-pass mechanics and dialect edge cases', () => {
+  test('fast-paths queries with no capabilities without copying', () => {
     const query: SqlQuery = {
-      sql: 'SELECT "id" FROM "public"."Event" WHERE "id" = $1',
-      args: ['ev-1'],
-      argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'TEXT' }],
+      sql: 'SELECT "public"."User"."id" FROM "public"."User" WHERE "public"."User"."id" = $1',
+      args: ['u-1'],
+      argTypes: [STRING_TYPE],
     };
-    expect(spliceQuery(query, 'postgres')).toBe(query);
+    expect(rewrite(query, {})).toBe(query);
   });
 
-  test('scrubs live sentinel from nextArgs so Postgres logs never see it and double-splicing is idempotent', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
-    const once = spliceQuery(
+  test('throws unspliced_capability on unknown capability (top-level, array, and active capability embedded in JSON string or plain object)', () => {
+    const unknownCap = cap('999');
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'SELECT 1 FROM "public"."User" WHERE "public"."User"."id" = $1',
+            args: [unknownCap],
+            argTypes: [STRING_TYPE],
+          },
+          {},
+        ),
+      'unspliced_capability',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'SELECT 1 FROM "public"."User" WHERE "public"."User"."id" = ANY($1)',
+            args: [[unknownCap]],
+            argTypes: [{ arity: 'list', scalarType: 'string' }],
+          },
+          {},
+        ),
+      'unspliced_capability',
+    );
+
+    // Active capability embedded inside a serialized JSON string or plain object is caught at adapter boundary.
+    const activeCap = cap('1');
+    const leaf = rawWhere(Prisma.sql`1 = 1`);
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'UPDATE "public"."Event" SET "meta" = $1',
+            args: [JSON.stringify({ id: { equals: activeCap } })],
+            argTypes: [{ arity: 'scalar', scalarType: 'json' }],
+          },
+          { [activeCap]: leaf },
+        ),
+      'unspliced_capability',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'UPDATE "public"."Event" SET "meta" = $1',
+            args: [{ id: { equals: activeCap } }],
+            argTypes: [{ arity: 'scalar', scalarType: 'json' }],
+          },
+          { [activeCap]: leaf },
+        ),
+      'unspliced_capability',
+    );
+  });
+
+  test('CAST() inside NOT reconciles ScopeFrame so subsequent negated predicates still get 2VL wrapping', () => {
+    const c1 = cap('1');
+    const c2 = cap('2');
+    const leaf1 = rawWhere(Prisma.sql`${column('score')} > ${10}`);
+    const leaf2 = rawWhere(Prisma.sql`${column('cap')} > ${20}`);
+
+    const pg = rewrite(
       {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1',
-        args: [leaf.id.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
+        sql: 'SELECT "id" FROM "t" WHERE NOT ("t"."id" = CAST($1 AS uuid)) OR NOT ("t"."id" = $2)',
+        args: [c1, c2],
+        argTypes: [STRING_TYPE, STRING_TYPE],
       },
+      { [c1]: leaf1, [c2]: leaf2 },
       'postgres',
     );
+    expect(pg.sql.match(/IS TRUE/g)).toHaveLength(2);
 
-    expect(once.args[0]).toBe('');
-    expect(once.args[1]).toBe(10);
-    expect(once.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'string' });
-    // Second splice on already-spliced query is a clean no-op
-    expect(spliceQuery(once, 'postgres')).toBe(once);
+    const sqlite = rewrite(
+      {
+        sql: 'SELECT "id" FROM "t" WHERE NOT ("t"."id" = CAST(? AS TEXT)) OR NOT ("t"."id" = ?)',
+        args: [c1, c2],
+        argTypes: [STRING_TYPE, STRING_TYPE],
+      },
+      { [c1]: leaf1, [c2]: leaf2 },
+      'sqlite',
+    );
+    expect(sqlite.sql.match(/COALESCE\(/g)).toHaveLength(2);
   });
 
-  test('throws unspliced_sentinel on unregistered sentinel (top-level and inside array)', () => {
+  test('enforces dialect-specific lexer rules (PG $01/CR/digit-boundary, SQLite named/numeric/unicode params & CR/digit-boundary, MySQL --/double-quote/executable comments)', () => {
+    const c = cap('1');
+    const pgQuery = {
+      sql: 'SELECT 1 FROM "E" WHERE "E"."id" = $1',
+      args: [c],
+      argTypes: [STRING_TYPE],
+    };
+    const sqliteQuery = {
+      sql: 'SELECT 1 FROM "E" WHERE "E"."id" = ?',
+      args: [c],
+      argTypes: [STRING_TYPE],
+    };
+    const mysqlQuery = {
+      sql: 'SELECT 1 FROM `E` WHERE `E`.`id` = ?',
+      args: [c],
+      argTypes: [STRING_TYPE],
+    };
+
+    // Postgres $01 bare placeholder and adjacent digit after generated $1 placeholder
+    expectRawWhereError(
+      () => rewrite(pgQuery, { [c]: rawWhere(Prisma.sql`${column('a')} = $01`) }, 'postgres'),
+      'invalid_fragment',
+    );
     expectRawWhereError(
       () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-            args: [`${SENTINEL_PREFIX}forged`],
-            argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'TEXT' }],
-          },
-          'postgres',
-        ),
-      'unspliced_sentinel',
+        rewrite(pgQuery, { [c]: rawWhere({ strings: ['a = ', '0'], values: [1] }) }, 'postgres'),
+      'invalid_fragment',
+    );
+    // Postgres CR terminates line comment cleanly; SQLite CR does NOT terminate line comment
+    const crCommentLeaf = rawWhere({
+      strings: ['a = 1 -- cr comment\r AND b = ', ''],
+      values: [2],
+    });
+    const pgCr = rewrite(pgQuery, { [c]: crCommentLeaf }, 'postgres');
+    expect(pgCr.args).toEqual([2]);
+    expectRawWhereError(
+      () => rewrite(sqliteQuery, { [c]: crCommentLeaf }, 'sqlite'),
+      'invalid_fragment',
     );
 
+    // SQLite named/numbered/unicode parameters and trailing digit after ? placeholder rejected in fragments
+    for (const badSqlite of [
+      rawWhere(Prisma.sql`${column('a')} = :name`),
+      rawWhere(Prisma.sql`${column('a')} = @name`),
+      rawWhere(Prisma.sql`${column('a')} = $name`),
+      rawWhere(Prisma.sql`${column('a')} = $1`),
+      rawWhere(Prisma.sql`${column('a')} = $::name`),
+      rawWhere(Prisma.sql`${column('a')} = @::name`),
+      rawWhere(Prisma.sql`${column('a')} = #name`),
+      rawWhere(Prisma.sql`${column('a')} = :1`),
+      rawWhere(Prisma.sql`${column('a')} = @1`),
+      rawWhere(Prisma.sql`${column('a')} = :é`),
+      rawWhere(Prisma.sql`${column('a')} = ?123`),
+      rawWhere({ strings: ['a = ', '1'], values: [1] }),
+    ]) {
+      expectRawWhereError(
+        () => rewrite(sqliteQuery, { [c]: badSqlite }, 'sqlite'),
+        'invalid_fragment',
+      );
+    }
+    // SQLite non-nested block comments end at first */ (so `/* /* */ 1 = 1` is valid, not unclosed)
+    const sqliteComment = rewrite(
+      sqliteQuery,
+      { [c]: rawWhere(Prisma.sql`/* /* */ ${column('a')} = ${1}`) },
+      'sqlite',
+    );
+    expect(sqliteComment.args).toEqual([1]);
+
+    // MySQL executable comments rejected in fragments, `--1` without space is double-minus,
+    // and double-quoted strings with backslash escapes do not falsely trigger bare `?` errors.
     expectRawWhereError(
       () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = ANY($1)',
-            args: [[`${SENTINEL_PREFIX}forged`]],
-            argTypes: [{ arity: 'list', scalarType: 'string', dbType: 'TEXT' }],
-          },
+        rewrite(mysqlQuery, { [c]: rawWhere(Prisma.sql`/*!50000 ${column('a')} = 1 */`) }, 'mysql'),
+      'invalid_fragment',
+    );
+    const mysqlDoubleMinus = rewrite(
+      mysqlQuery,
+      { [c]: rawWhere({ strings: ['a = --1 AND b = ', ''], values: [2] }) },
+      'mysql',
+    );
+    expect(mysqlDoubleMinus.args).toEqual([2]);
+    const mysqlDoubleQuote = rewrite(
+      mysqlQuery,
+      { [c]: rawWhere(Prisma.sql`${column('a')} = "hello \\" ?" AND ${column('b')} = ${3}`) },
+      'mysql',
+    );
+    expect(mysqlDoubleQuote.args).toEqual([3]);
+    // In Postgres, `--1` IS an unterminated line comment that swallows the following placeholder.
+    expectRawWhereError(
+      () =>
+        rewrite(
+          pgQuery,
+          { [c]: rawWhere({ strings: ['a = --1 AND b = ', ''], values: [2] }) },
           'postgres',
         ),
-      'unspliced_sentinel',
+      'invalid_fragment',
     );
   });
 
-  test('tolerates Postgres casts (multi-word, parameterized, array, CAST) and preserves trailing AND/OR/ORDER BY suffixes', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
-    const sentinel = leaf.id.equals;
-
-    const cases: { sql: string; expectedSuffix: string }[] = [
+  test('handles Postgres casts (multi-word, parameterized, array, CAST) and preserves trailing AND/OR/ORDER BY', () => {
+    const leaf = rawWhere(Prisma.sql`${column('score')} > ${10}`);
+    const c = cap('1');
+    const cases: Array<{ sql: string; expectedSuffix: string }> = [
       {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ("public"."UuidRecord"."id" = $1::uuid AND "public"."UuidRecord"."cap" > $2)',
-        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2)',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ("public"."UuidRecord"."id" = $1::uuid OR "public"."UuidRecord"."cap" > $2)',
-        expectedSuffix: ' OR "public"."UuidRecord"."cap" > $2)',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::uuid ORDER BY "public"."UuidRecord"."id" ASC',
-        expectedSuffix: ' ORDER BY "public"."UuidRecord"."id" ASC',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::character varying(36) AND "public"."UuidRecord"."cap" > $2',
+        sql: 'SELECT "id" FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::uuid AND "public"."UuidRecord"."cap" > $2',
         expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
       },
       {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::timestamp with time zone AND "public"."UuidRecord"."cap" > $2',
-        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::text[] AND "public"."UuidRecord"."cap" > $2',
-        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = CAST($1 AS varchar(255)) AND "public"."UuidRecord"."cap" > $2',
-        expectedSuffix: ' AND "public"."UuidRecord"."cap" > $2',
-      },
-      {
-        sql: 'SELECT * FROM "public"."UuidRecord" WHERE ( "public"."UuidRecord"."id" ) = ( CAST($1 AS character varying(36)) ) OR "public"."UuidRecord"."cap" > $2',
+        sql: 'SELECT "id" FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::double precision OR "public"."UuidRecord"."cap" > $2',
         expectedSuffix: ' OR "public"."UuidRecord"."cap" > $2',
       },
+      {
+        sql: 'SELECT "id" FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::timestamp with time zone ORDER BY "id" ASC',
+        expectedSuffix: ' ORDER BY "id" ASC',
+      },
+      {
+        sql: 'SELECT "id" FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = CAST($1 AS character varying(36)) AND "cap" = $2',
+        expectedSuffix: ' AND "cap" = $2',
+      },
+      {
+        sql: 'SELECT "id" FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1::text[] AND "cap" = $2',
+        expectedSuffix: ' AND "cap" = $2',
+      },
     ];
 
-    for (const { sql, expectedSuffix } of cases) {
-      const hasSecond = sql.includes('$2');
-      const out = spliceQuery(
+    for (const item of cases) {
+      const hasSecond = item.sql.includes('$2');
+      const out = rewrite(
         {
-          sql,
-          args: hasSecond ? [sentinel, 5] : [sentinel],
-          argTypes: hasSecond
-            ? [
-                { arity: 'scalar', scalarType: 'string', dbType: 'UUID' },
-                { arity: 'scalar', scalarType: 'int' },
-              ]
-            : [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
+          sql: item.sql,
+          args: hasSecond ? [c, 20] : [c],
+          argTypes: hasSecond ? [STRING_TYPE, INT_TYPE] : [STRING_TYPE],
         },
-        'postgres',
+        { [c]: leaf },
       );
-      const opens = (out.sql.match(/\(/g) ?? []).length;
-      const closes = (out.sql.match(/\)/g) ?? []).length;
-      expect(opens).toBe(closes);
-      expect(out.sql).toContain('"public"."UuidRecord"."score" > $');
-      expect(out.sql.endsWith(expectedSuffix)).toBe(true);
-      expect(out.args[0]).toBe('');
+      expect(out.sql).toContain('"public"."UuidRecord"."score" > $1');
+      expect(out.sql.endsWith(item.expectedSuffix)).toBe(true);
+      expect(out.args).toEqual(hasSecond ? [10, 20] : [10]);
     }
   });
 
-  test('preserves $&, $$, and $1 inside rendered SQL and handles special anchor column names', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."note" = 'cost $$ and $& and $1'`, {
-      anchorField: 'weird',
-      anchorColumn: 'a.b+c"d',
-    });
-    const out = spliceQuery(
+  test('preserves $&, $$, and $1 inside rendered SQL and handles multiple capabilities cleanly', () => {
+    const c1 = cap('1');
+    const c2 = cap('2');
+    const leaf1 = rawWhere(Prisma.sql`${column('note')} = ${'literal $2 $$ $&'}`);
+    const leaf2 = rawWhere(Prisma.sql`${column('score')} > ${5}`);
+
+    const out = rewrite(
       {
-        sql: 'SELECT * FROM "public"."T" WHERE "public"."T"."a.b+c""d" = $1',
-        args: [leaf.weird.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+        sql: 'SELECT "t1"."id" FROM "public"."Event" AS "t1" WHERE ("t1"."id" = $1 AND "t1"."id" = $2 AND "t1"."tier" = $3)',
+        args: [c1, c2, 9],
+        argTypes: [STRING_TYPE, STRING_TYPE, INT_TYPE],
       },
-      'postgres',
+      { [c1]: leaf1, [c2]: leaf2 },
     );
-    expect(out.sql).toContain(`"public"."T"."note" = 'cost $$ and $& and $1'`);
+
+    expect(out.sql).toContain('"t1"."note" = $1');
+    expect(out.sql).toContain('"t1"."score" > $2');
+    expect(out.sql).toContain('"t1"."tier" = $3');
+    expect(out.args).toEqual(['literal $2 $$ $&', 5, 9]);
   });
 
-  test('splices right-to-left so an adversarial literal in sentinel 1 cannot hijack sentinel 2', () => {
-    const leaf1 = rawWhere(Prisma.sql`${self}."title" <> '"public"."Event"."id" = $2'`);
-    const leaf2 = rawWhere(Prisma.sql`${self}."views" > ${5}`);
+  test('preserves indexes in positive WHERE / EXISTS / NOT EXISTS and enforces 2VL under NOT / double NOT', () => {
+    const c = cap('1');
+    const leaf = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
 
-    const out = spliceQuery(
-      {
-        sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 AND "public"."Event"."id" = $2)',
-        args: [leaf1.id.equals, leaf2.id.equals],
-        argTypes: [
-          { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
-          { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
-        ],
-      },
-      'postgres',
-    );
-    expect(out.sql).toContain(`"public"."Event"."title" <> '"public"."Event"."id" = $2'`);
-    expect(out.sql).toContain('"public"."Event"."views" > $3');
-    expect(out.args).toEqual(['', '', 5]);
-  });
-
-  test('throws pattern_mismatch for missing column, duplicate matches, non-equality ops, or extra $k refs', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."a" = 1`);
-    const s = leaf.id.equals;
-    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
-
-    // Non-equality operator (<>, ILIKE)
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" <> $1',
-            args: [s],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" ILIKE $1',
-            args: [s],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-    // Duplicate match
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 OR "public"."Event"."id" = $1)',
-            args: [s],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-    // Extra non-anchor reference to $1
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT $1 FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-            args: [s],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-  });
-
-  test('analyzeSqlPosition and conditional IS TRUE preserve indexes in positive WHERE and 2VL under boolean NOT', () => {
-    const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
-    const sentinel = leaf.id.equals;
-    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
-
-    const positiveShapes = [
-      'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" = 1 AND "public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" = 1 OR "public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" IS NOT NULL AND "public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" NOT IN (1, 2) AND "public"."Event"."id" = $1)',
-      `SELECT * FROM "public"."Event" WHERE ("public"."Event"."note" = 'NOT' AND "public"."Event"."id" = $1)`,
-      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."not" = true AND "public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE /* NOT */ ("public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE -- NOT\n"public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1)) AND "public"."Event"."id" = $1',
-      // `none` emits NOT EXISTS(SELECT ... WHERE <predicate>): subquery boundary keeps inner WHERE positive
-      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE NOT (EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1))',
-      // CTE with NOT does not leak into outer WHERE
-      'WITH "c" AS (SELECT 1 FROM "public"."Event" WHERE NOT "a" = 1) SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-      // Escape string E'...', dollar quotes, nested block comments, parenthesized UNION
-      `SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."note" = E'it\\'s ok')) AND "public"."Event"."id" = $1`,
-      'SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $$NOT ($$ AND "public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE /* outer /* inner */ NOT */ "public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE NOT ((SELECT false FROM "public"."Task" WHERE "a" = 1) UNION SELECT true FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1)',
-      'SELECT 1 FROM "public"."Event" WHERE NOT "a" = 1 UNION SELECT 1 FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+    const positiveSqls = [
+      'SELECT "id" FROM "Event" WHERE "public"."Event"."id" = $1',
+      'SELECT "id" FROM "Org" WHERE EXISTS (SELECT 1 FROM "Event" WHERE "Event"."id" = $1)',
+      'SELECT "id" FROM "Org" WHERE NOT EXISTS (SELECT 1 FROM "Event" WHERE "Event"."id" = $1)',
+      'SELECT "id" FROM "Event" WHERE NOT (NOT ("public"."Event"."id" = $1))',
     ];
-
-    for (const sql of positiveShapes) {
-      const idx = sql.lastIndexOf('"."id" = $1');
-      expect(analyzeSqlPosition(sql, idx, 'postgres').negated).toBe(false);
-      const out = spliceQuery({ sql, args: [sentinel], argTypes }, 'postgres');
+    for (const sql of positiveSqls) {
+      const out = rewrite({ sql, args: [c], argTypes: [STRING_TYPE] }, { [c]: leaf });
       expect(out.sql).not.toContain('IS TRUE');
-      expect(out.sql).toContain('($1::text IS NOT NULL AND (\n');
     }
 
-    const negatedShapes = [
-      'SELECT * FROM "public"."Event" WHERE (NOT "public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE NOT "public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."id" = $1))',
-      'SELECT * FROM "public"."Event" WHERE NOT("public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1 AND "public"."Event"."id" = $1))',
-      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1 OR "public"."Event"."id" = $1))',
-      // `every`: NOT EXISTS(SELECT ... WHERE (NOT <predicate>) AND ...)
-      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE (NOT ("t1"."id" = $1)) AND "t1"."eventId" = "public"."Event"."id")',
-      // `isNot`: ((NOT <predicate>) OR (<fk> IS NULL))
-      'SELECT * FROM "public"."Event" WHERE ((NOT ("public"."Event"."id" = $1)) OR "public"."Event"."sponsorId" IS NULL)',
-      // Double/triple NOT
-      'SELECT * FROM "public"."Event" WHERE (NOT (NOT ("public"."Event"."id" = $1)))',
-      // Escape string E'...', dollar quotes, nested block comments, CASE, TRUE/EXISTS comparisons, BETWEEN
-      `SELECT * FROM "public"."Event" WHERE ("public"."Event"."note" = E'it\\'s ok' AND NOT "public"."Event"."id" = $1)`,
-      `SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $$it's$$ AND NOT "public"."Event"."id" = $1`,
-      `SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $tag$it's$tag$ AND NOT "public"."Event"."id" = $1`,
-      'SELECT * FROM "public"."Event" WHERE NOT /* outer /* inner */ exists */ "public"."Event"."id" = $1',
-      'SELECT * FROM "public"."Event" WHERE NOT CASE WHEN "a" = 1 THEN "public"."Event"."id" = $1 ELSE false END',
-      'SELECT * FROM "public"."Event" WHERE NOT TRUE = ("public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1) = ("public"."Event"."id" = $1)',
-      'SELECT * FROM "public"."Event" WHERE NOT "x" BETWEEN ("a" = 1) AND ("public"."Event"."id" = $1)',
+    const negatedSqls = [
+      'SELECT "id" FROM "Event" WHERE NOT ("public"."Event"."id" = $1)',
+      'SELECT "id" FROM "Event" WHERE NOT "public"."Event"."id" = $1',
+      'SELECT "id" FROM "Org" WHERE NOT EXISTS (SELECT 1 FROM "Event" WHERE NOT ("Event"."id" = $1))',
     ];
+    for (const sql of negatedSqls) {
+      const pg = rewrite({ sql, args: [c], argTypes: [STRING_TYPE] }, { [c]: leaf }, 'postgres');
+      expect(pg.sql).toContain('IS TRUE');
 
-    for (const sql of negatedShapes) {
-      const idx = sql.lastIndexOf('"."id" = $1');
-      expect(analyzeSqlPosition(sql, idx, 'postgres').negated).toBe(true);
-      const out = spliceQuery({ sql, args: [sentinel], argTypes }, 'postgres');
-      expect(out.sql).toContain('IS TRUE');
-      expect(out.sql).toContain('($1::text IS NOT NULL AND ((\n');
+      const sqlite = rewrite(
+        { sql: sql.replace('$1', '?'), args: [c], argTypes: [STRING_TYPE] },
+        { [c]: leaf },
+        'sqlite',
+      );
+      expect(sqlite.sql).toContain('COALESCE(');
+      expect(sqlite.sql).toContain(', 0)');
+
+      const mysql = rewrite(
+        {
+          sql: sql.replace(/"/g, '`').replace('$1', '?'),
+          args: [c],
+          argTypes: [STRING_TYPE],
+        },
+        { [c]: leaf },
+        'mysql',
+      );
+      expect(mysql.sql).toContain('IS TRUE');
     }
+  });
+
+  test('fails closed on SET/VALUES/SELECT clauses, wrong anchor column, non-equality ops, and unsafe fragment SQL', () => {
+    const c = cap('1');
+    const leaf = rawWhere(Prisma.sql`${column('a')} = ${1}`);
+
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'UPDATE "User" SET "User"."id" = $1', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: leaf },
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'SELECT "User"."id" = $1 FROM "User"', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: leaf },
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'SELECT 1 FROM "User" WHERE "User"."other" = $1',
+            args: [c],
+            argTypes: [STRING_TYPE],
+          },
+          { [c]: leaf },
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          {
+            sql: 'SELECT 1 FROM "User" WHERE "User"."id" <> $1',
+            args: [c],
+            argTypes: [STRING_TYPE],
+          },
+          { [c]: leaf },
+        ),
+      'pattern_mismatch',
+    );
+
+    const badFragments = [
+      rawWhere(Prisma.sql`${column('a')} = $1`),
+      rawWhere(Prisma.sql`${column('a')} = 'unclosed`),
+      rawWhere(Prisma.sql`${column('a')} = 1 /* unclosed`),
+      rawWhere(Prisma.sql`${column('a')} = 1 -- swallows\n AND ${column('b')} = 2`),
+    ];
+    // Notice the 4th has a newline so it's valid; test an unterminated line comment before an interpolation:
+    const swallowed = rawWhere({ strings: ['a = 1 -- comment', ''], values: [2] });
+    for (const bad of [...badFragments.slice(0, 3), swallowed]) {
+      expectRawWhereError(
+        () =>
+          rewrite(
+            {
+              sql: 'SELECT 1 FROM "User" WHERE "User"."id" = $1',
+              args: [c],
+              argTypes: [STRING_TYPE],
+            },
+            { [c]: bad },
+          ),
+        'invalid_fragment',
+      );
+    }
+  });
+
+  test('enforces dialect-specific parameter rules (arrays, SQLite Decimal & Int64 BigInt, Postgres datetime)', () => {
+    const c = cap('1');
+    const dtLeaf = rawWhere(Prisma.sql`${column('at')} = ${new Date('2026-06-10T12:00:00.000Z')}`);
+    const pgDt = rewrite(
+      { sql: 'SELECT 1 FROM "E" WHERE "E"."id" = $1', args: [c], argTypes: [STRING_TYPE] },
+      { [c]: dtLeaf },
+      'postgres',
+    );
+    expect(pgDt.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'string' });
+
+    const mysqlDt = rewrite(
+      { sql: 'SELECT 1 FROM `E` WHERE `E`.`id` = ?', args: [c], argTypes: [STRING_TYPE] },
+      { [c]: dtLeaf },
+      'mysql',
+    );
+    expect(mysqlDt.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'datetime' });
+
+    const arrLeaf = rawWhere(Prisma.sql`${column('tags')} && ${['a']}`);
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'SELECT 1 FROM `E` WHERE `E`.`id` = ?', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: arrLeaf },
+          'mysql',
+        ),
+      'invalid_value',
+    );
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'SELECT 1 FROM "E" WHERE "E"."id" = ?', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: arrLeaf },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
+
+    const decLeaf = rawWhere(Prisma.sql`${column('amt')} = ${new Prisma.Decimal('1.23')}`);
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'SELECT 1 FROM "E" WHERE "E"."id" = ?', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: decLeaf },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
+
+    const hugeBigIntLeaf = rawWhere(Prisma.sql`${column('n')} = ${9223372036854775808n}`);
+    expectRawWhereError(
+      () =>
+        rewrite(
+          { sql: 'SELECT 1 FROM "E" WHERE "E"."id" = ?', args: [c], argTypes: [STRING_TYPE] },
+          { [c]: hugeBigIntLeaf },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
   });
 });
 
-describe('createRawWhereAdapter proxy contract', () => {
-  test('rejects unsupported adapter factories (sqlserver) and accepts postgres, mysql, and sqlite with provider-aware isRawWhereClient', () => {
-    const mssqlFactory = {
-      provider: 'sqlserver',
-      adapterName: 'fake-mssql',
-      connect: async () => ({}) as SqlDriverAdapter,
-    } as unknown as SqlDriverAdapterFactory;
-
-    expectRawWhereError(() => createRawWhereAdapter(mssqlFactory), 'invalid_options');
-    expect(isRawWhereClient({ _engineConfig: { adapter: mssqlFactory } })).toBe(false);
-
-    for (const provider of ['postgres', 'mysql', 'sqlite'] as const) {
-      const factory = {
+describe('withRawWhere client & adapter proxy contract', () => {
+  test('rejects unsupported and prototype-inherited providers (sqlserver, constructor, toString) with unsupported_provider', () => {
+    for (const provider of ['sqlserver', 'constructor', 'toString']) {
+      const bad = {
         provider,
-        adapterName: `fake-${provider}`,
+        adapterName: 'bad',
         connect: async () => ({}) as SqlDriverAdapter,
       } as unknown as SqlDriverAdapterFactory;
-      const wrapped = createRawWhereAdapter(factory);
-      const fakeClient = { _engineConfig: { adapter: wrapped } };
-      expect(isRawWhereClient(fakeClient)).toBe(true);
-      expect(isRawWhereClient(fakeClient, provider)).toBe(true);
-      const other = provider === 'postgres' ? 'mysql' : 'postgres';
-      expect(isRawWhereClient(fakeClient, other)).toBe(false);
+      expectRawWhereError(
+        () => withRawWhere(bad, () => ({ $extends: () => ({}) })),
+        'unsupported_provider',
+      );
     }
   });
 
-  test('wraps queryRaw, executeRaw, startTransaction, connectToShadowDb, preserves #private fields, rejects asynchronously, and is double-wrap idempotent', async () => {
-    const seen: SqlQuery[] = [];
+  test('lowers leaves, enforces placement & anchorField, rejects forged UUIDs, preserves #private fields & __proto__, and cleans up on error', async () => {
+    class FakeAdapter {
+      #secret = 'ok';
+      provider = 'postgres' as const;
+      adapterName = 'fake-pg';
+      lastQuery: SqlQuery | undefined;
 
-    class FakeTransaction implements Transaction {
-      readonly provider = 'postgres' as const;
-      readonly adapterName = 'fake-pg';
-      readonly options = { usePhantomQuery: false };
-      #tag = 'tx-private';
-      get tag(): string {
-        return this.#tag;
-      }
-      async queryRaw(query: SqlQuery) {
-        seen.push(query);
-        return { columnNames: [], columnTypes: [], rows: [] };
-      }
-      async executeRaw(query: SqlQuery) {
-        seen.push(query);
-        return 1;
-      }
-      async commit() {}
-      async rollback() {}
-    }
-
-    class FakeAdapter implements SqlDriverAdapter {
-      readonly provider = 'postgres' as const;
-      readonly adapterName = 'fake-pg';
-      #secret = 'adapter-private';
-      get secret(): string {
-        return this.#secret;
-      }
-      async queryRaw(query: SqlQuery) {
-        seen.push(query);
-        return { columnNames: [], columnTypes: [], rows: [] };
-      }
-      async executeRaw(query: SqlQuery) {
-        seen.push(query);
-        return 1;
-      }
-      async startTransaction() {
-        return new FakeTransaction();
-      }
-      async executeScript() {}
-      async dispose() {}
-    }
-
-    class FakeFactory implements SqlMigrationAwareDriverAdapterFactory {
-      readonly provider = 'postgres' as const;
-      readonly adapterName = 'fake-pg';
-      #label = 'factory-private';
-      get label(): string {
-        return this.#label;
-      }
-      async connect() {
-        return new FakeAdapter();
-      }
-      async connectToShadowDb() {
-        return new FakeAdapter();
+      async connect(): Promise<SqlDriverAdapter> {
+        const selfAdapter = this;
+        return {
+          provider: 'postgres',
+          adapterName: 'fake-pg',
+          async queryRaw(query: SqlQuery) {
+            expect(selfAdapter.#secret).toBe('ok');
+            selfAdapter.lastQuery = query;
+            return { columnNames: [], columnTypes: [], rows: [] };
+          },
+          async executeRaw(query: SqlQuery) {
+            selfAdapter.lastQuery = query;
+            return 0;
+          },
+          async startTransaction() {
+            return {
+              provider: 'postgres',
+              adapterName: 'fake-pg',
+              options: { usePhantomQuery: false },
+              queryRaw: async (q: SqlQuery) => {
+                selfAdapter.lastQuery = q;
+                return { columnNames: [], columnTypes: [], rows: [] };
+              },
+              executeRaw: async (q: SqlQuery) => {
+                selfAdapter.lastQuery = q;
+                return 0;
+              },
+              commit: async () => {},
+              rollback: async () => {},
+            };
+          },
+        } as unknown as SqlDriverAdapter;
       }
     }
 
-    // Double-wrap to confirm idempotence and per-client capability isolation
-    const plainFactory = new FakeFactory();
-    const wrapped = createRawWhereAdapter(createRawWhereAdapter(plainFactory));
-    expect(isRawWhereClient({ _engineConfig: { adapter: wrapped } })).toBe(true);
-    expect(isRawWhereClient({ _originalClient: { _engineConfig: { adapter: wrapped } } })).toBe(
-      true,
-    );
-    expect(isRawWhereClient({ _engineConfig: { adapter: plainFactory } })).toBe(false);
-    expect(isRawWhereClient(null)).toBe(false);
-    expect(isRawWhereClient({})).toBe(false);
-    expect(wrapped.label).toBe('factory-private');
+    const fake = new FakeAdapter();
+    let capturedHook:
+      | ((params: {
+          model?: string;
+          args: unknown;
+          query: (a: unknown) => Promise<unknown>;
+        }) => Promise<unknown>)
+      | undefined;
+    let wrappedAdapter: SqlDriverAdapterFactory | undefined;
+    let baseClient: Record<string, unknown> | undefined;
 
-    const adapter = await wrapped.connect();
-    expect((adapter as unknown as FakeAdapter).secret).toBe('adapter-private');
-
-    const leaf = rawWhere(Prisma.sql`${self}."x" > ${42}`);
-    const query: SqlQuery = {
-      sql: 'SELECT * FROM "public"."E" WHERE "public"."E"."id" = $1',
-      args: [leaf.id.equals],
-      argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-    };
-
-    await adapter.queryRaw(query);
-    await adapter.executeRaw(query);
-    const tx = await adapter.startTransaction();
-    expect((tx as unknown as FakeTransaction).tag).toBe('tx-private');
-    await tx.queryRaw(query);
-    await tx.executeRaw(query);
-    const shadow = await wrapped.connectToShadowDb();
-    await shadow.queryRaw(query);
-
-    expect(seen).toHaveLength(5);
-    for (const q of seen) {
-      expect(q.sql).toContain('"public"."E"."x" > $2');
-      expect(q.args).toEqual(['', 42]);
-    }
-
-    // Async rejection (not synchronous throw) on forged sentinel
-    const forged: SqlQuery = {
-      sql: 'SELECT * FROM "public"."E" WHERE "public"."E"."id" = $1',
-      args: [`${SENTINEL_PREFIX}forged`],
-      argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-    };
-    const promise = adapter.queryRaw(forged);
-    expect(promise).toBeInstanceOf(Promise);
-    await expect(promise).rejects.toMatchObject({
-      name: 'RawWhereError',
-      code: 'unspliced_sentinel',
-    });
-
-    const txPromise = tx.executeRaw(forged);
-    expect(txPromise).toBeInstanceOf(Promise);
-    await expect(txPromise).rejects.toMatchObject({
-      name: 'RawWhereError',
-      code: 'unspliced_sentinel',
-    });
-  });
-});
-
-describe('multi-provider splicing, identifier(), and lexical guards', () => {
-  test('identifier() validates inputs, rejects arrays, and quotes per provider at splice time', () => {
-    expectRawWhereError(() => identifier(''), 'invalid_value');
-    expectRawWhereError(() => identifier('   '), 'invalid_value');
-    expectRawWhereError(() => identifier('bad\0col'), 'invalid_value');
-    expectRawWhereError(() => identifier(123 as unknown as string), 'invalid_value');
+    // Rejects createClient that ignores the provided adapter argument.
     expectRawWhereError(
-      () => rawWhere(Prisma.sql`${self}."x" = ANY(${[identifier('a')]})`),
-      'invalid_value',
+      () =>
+        withRawWhere(fake as unknown as SqlDriverAdapterFactory, () => ({
+          _engineConfig: { adapter: fake },
+          $extends: () => ({}),
+        })),
+      'invalid_options',
     );
 
-    const leaf = rawWhere(
-      Prisma.sql`${self}.${identifier('a.b"c`d')} > ${self}.${identifier('budget')}`,
-    );
-
-    const pg = spliceQuery(
-      {
-        sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
-        args: [leaf.id.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-      },
-      'postgres',
-    );
-    expect(pg.sql).toContain('"public"."Deal"."a.b""c`d" > "public"."Deal"."budget"');
-
-    const mysql = spliceQuery(
-      {
-        sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
-        args: [leaf.id.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-      },
-      'mysql',
-    );
-    expect(mysql.sql).toContain('`app`.`Deal`.`a.b"c``d` > `app`.`Deal`.`budget`');
-    expect(mysql.args).toEqual([]);
-    expect(mysql.argTypes).toEqual([]);
-
-    const sqlite = spliceQuery(
-      {
-        sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
-        args: [leaf.id.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-      },
-      'sqlite',
-    );
-    expect(sqlite.sql).toContain('`main`.`Deal`."a.b""c`d" > `main`.`Deal`."budget"');
-    expect(sqlite.args).toEqual([]);
-  });
-
-  test('allows token-only fragments and rejects reserved sentinel prefix in fragment parameters', () => {
-    const tokenOnly = rawWhere(Prisma.sql`${identifier('active')}`);
-    const out = spliceQuery(
-      {
-        sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
-        args: [tokenOnly.id.equals],
-        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-      },
-      'sqlite',
-    );
-    expect(out.sql).toContain('"active"');
-
-    expectRawWhereError(
-      () => rawWhere(Prisma.sql`${self}."note" = ${`${SENTINEL_PREFIX}smuggled`}`),
-      'invalid_value',
-    );
-    expectRawWhereError(
-      () => rawWhere(Prisma.sql`${self}."tags" && ${[`${SENTINEL_PREFIX}smuggled`]}`),
-      'invalid_value',
-    );
-  });
-
-  test('positional splicing builds SQL, args, and argTypes in one forward pass and is double-splice idempotent', () => {
-    const leaf1 = rawWhere(
-      Prisma.sql`${self}.${identifier('spent')} > ${100} AND ${self}.${identifier('title')} <> ${'a?b'}`,
-    );
-    const leaf2 = rawWhere(Prisma.sql`${self}.${identifier('active')} = ${true}`);
-
-    for (const provider of ['mysql', 'sqlite'] as const) {
-      const sql =
-        provider === 'mysql'
-          ? 'SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE (`app`.`Deal`.`organizationId` = ? AND `app`.`Deal`.`id` = ? AND `app`.`Deal`.`tier` >= ? AND `app`.`Deal`.`id` = ? AND `app`.`Deal`.`title` <> ?)'
-          : 'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE (`main`.`Deal`.`organizationId` = ? AND `main`.`Deal`.`id` = ? AND `main`.`Deal`.`tier` >= ? AND `main`.`Deal`.`id` = ? AND `main`.`Deal`.`title` <> ?)';
-
-      const once = spliceQuery(
-        {
-          sql,
-          args: ['org-1', leaf1.id.equals, 2, leaf2.id.equals, 'skip'],
-          argTypes: [
-            { arity: 'scalar', scalarType: 'string' },
-            { arity: 'scalar', scalarType: 'string' },
-            { arity: 'scalar', scalarType: 'int' },
-            { arity: 'scalar', scalarType: 'string' },
-            { arity: 'scalar', scalarType: 'string' },
-          ],
+    const client = withRawWhere(fake as unknown as SqlDriverAdapterFactory, (adapter) => {
+      wrappedAdapter = adapter;
+      baseClient = {
+        _engineConfig: { adapter },
+        $extends(ext: {
+          client?: Record<string, unknown>;
+          query: {
+            $allOperations: (params: {
+              model?: string;
+              args: unknown;
+              query: (a: unknown) => Promise<unknown>;
+            }) => Promise<unknown>;
+          };
+        }) {
+          capturedHook = ext.query.$allOperations;
+          return { ...ext.client };
         },
-        provider,
-      );
+      };
+      return baseClient as unknown as { $extends(ext: unknown): unknown };
+    });
 
-      expect(once.args).toEqual(['org-1', 100, 'a?b', 2, true, 'skip']);
-      expect(once.argTypes).toEqual([
-        { arity: 'scalar', scalarType: 'string' },
-        { arity: 'scalar', scalarType: 'int' },
-        { arity: 'scalar', scalarType: 'string' },
-        { arity: 'scalar', scalarType: 'int' },
-        { arity: 'scalar', scalarType: 'boolean' },
-        { arity: 'scalar', scalarType: 'string' },
-      ]);
-      expect(once.sql).not.toContain('IS NOT NULL');
-      expect(spliceQuery(once, provider)).toBe(once);
-    }
-  });
+    // Base client captured inside createClient must NOT pass isRawWhereClient.
+    expect(isRawWhereClient(baseClient)).toBe(false);
+    expect(isRawWhereClient(client, 'postgres')).toBe(true);
+    expect(isRawWhereClient(client, 'mysql')).toBe(false);
+    if (!capturedHook || !wrappedAdapter) throw new Error('expected hook and wrapped adapter');
 
-  test('uses COALESCE(..., 0) under SQLite NOT and IS TRUE under MySQL NOT while respecting provider lexing', () => {
-    const leaf = rawWhere(Prisma.sql`${self}.${identifier('flag')} = ${1}`);
-    const sentinel = leaf.id.equals;
-    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
+    const conn = await wrappedAdapter.connect();
+    const leaf = rawWhere(Prisma.sql`${column('spent')} > ${100}`);
 
-    // SQLite: negated wraps in COALESCE(..., 0), positive stays bare, [col] and `col` are opaque
-    const sqliteNeg =
-      'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE (NOT `main`.`Deal`.`id` = ?)';
-    const sqliteNegOut = spliceQuery({ sql: sqliteNeg, args: [sentinel], argTypes }, 'sqlite');
-    expect(sqliteNegOut.sql).toContain('COALESCE((\n`main`.`Deal`."flag" = ?\n), 0)');
-    expect(sqliteNegOut.sql).not.toContain('IS TRUE');
-
-    const sqlitePos =
-      'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE ([NOT] = 1 AND `main`.`Deal`.`id` = ?)';
-    const sqlitePosOut = spliceQuery({ sql: sqlitePos, args: [sentinel], argTypes }, 'sqlite');
-    expect(sqlitePosOut.sql).not.toContain('COALESCE');
-
-    // MySQL: negated wraps in IS TRUE, `a--b` is arithmetic (not comment), # is comment, \' escapes quote
-    const mysqlNeg =
-      "SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE (`app`.`Deal`.`note` = 'it\\'s NOT' AND `app`.`Deal`.`a`--`app`.`Deal`.`b` > 0 AND NOT `app`.`Deal`.`id` = ?)";
-    const mysqlNegOut = spliceQuery({ sql: mysqlNeg, args: [sentinel], argTypes }, 'mysql');
-    expect(mysqlNegOut.sql).toContain('IS TRUE');
-
-    const mysqlHashPos =
-      'SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE # NOT\n`app`.`Deal`.`id` = ?';
-    const mysqlHashOut = spliceQuery({ sql: mysqlHashPos, args: [sentinel], argTypes }, 'mysql');
-    expect(mysqlHashOut.sql).not.toContain('IS TRUE');
-  });
-
-  test('rejects unsupported placeholders, executable comments, unclosed quotes, SET/VALUES clauses, and provider-incompatible params', () => {
-    const leaf = rawWhere(Prisma.sql`${self}.${identifier('x')} = ${1}`);
-    const sentinel = leaf.id.equals;
-    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
-
-    // SQLite numbered & named placeholders
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?1',
-            args: [sentinel],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`a` = :foo AND `main`.`Deal`.`id` = ?',
-            args: [sentinel],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'pattern_mismatch',
-    );
-
-    // MySQL executable comments
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE /*!50000 NOT */ `app`.`Deal`.`id` = ?',
-            args: [sentinel],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE /*M! NOT */ `app`.`Deal`.`id` = ?',
-            args: [sentinel],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'pattern_mismatch',
-    );
-
-    // Sentinel inside UPDATE SET clause (even if qualified)
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'UPDATE `app`.`Deal` SET `app`.`Deal`.`id` = ? WHERE `app`.`Deal`.`tier` = ?',
-            args: [sentinel, 1],
-            argTypes: [
-              { arity: 'scalar', scalarType: 'string' },
-              { arity: 'scalar', scalarType: 'int' },
-            ],
-          },
-          'mysql',
-        ),
-      'pattern_mismatch',
-    );
-
-    // Fragment raw placeholder & unclosed quote / comment
-    const rawPlaceholderLeaf = rawWhere(Prisma.sql`${self}.${identifier('x')} > ?`);
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
-            args: [rawPlaceholderLeaf.id.equals],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'invalid_fragment',
-    );
-
-    const rawPgPlaceholder = rawWhere(Prisma.sql`${self}."x" > $1`);
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
-            args: [rawPgPlaceholder.id.equals],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'invalid_fragment',
-    );
-
-    const unclosedQuote = rawWhere({ strings: ["'unclosed ", "'"], values: [1] });
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
-            args: [unclosedQuote.id.equals],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'invalid_fragment',
-    );
-
-    const unclosedLineComment = rawWhere({ strings: ['-- comment ', ' = 1'], values: [1] });
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
-            args: [unclosedLineComment.id.equals],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'invalid_fragment',
-    );
-
-    // Provider-specific Date ArgType + Array/Decimal/BigInt64 guards
-    const dateLeaf = rawWhere(
-      Prisma.sql`${self}.${identifier('startsAt')} >= ${new Date('2026-10-05T10:00:00Z')}`,
-    );
-    const pgDate = spliceQuery(
-      {
-        sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-        args: [dateLeaf.id.equals],
-        argTypes,
+    // Normal operation: lowers leaf -> adapter rewrites -> capability cleaned up in finally.
+    let mintedCap = '';
+    await capturedHook({
+      model: 'Event',
+      args: { where: leaf },
+      query: async (loweredArgs) => {
+        expect(activeCapabilityCount(client)).toBe(1);
+        mintedCap = (loweredArgs as { where: { id: { equals: string } } }).where.id.equals ?? '';
+        expect(mintedCap.startsWith(CAPABILITY_PREFIX)).toBe(true);
+        await conn.queryRaw({
+          sql: 'SELECT "id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+          args: [mintedCap],
+          argTypes: [STRING_TYPE],
+        });
       },
-      'postgres',
-    );
-    expect(pgDate.argTypes[1]).toEqual({ arity: 'scalar', scalarType: 'string' });
+    });
+    expect(activeCapabilityCount(client)).toBe(0);
+    expect(fake.lastQuery?.sql).toContain('"public"."Event"."spent" > $1');
+    expect(fake.lastQuery?.args).toEqual([100]);
 
-    const mysqlDate = spliceQuery(
-      {
-        sql: 'SELECT * FROM `app`.`Event` WHERE `app`.`Event`.`id` = ?',
-        args: [dateLeaf.id.equals],
-        argTypes,
+    // After operation completes, the minted capability is revoked (cannot be replayed!).
+    await expect(
+      conn.queryRaw({
+        sql: 'SELECT "id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+        args: [mintedCap],
+        argTypes: [STRING_TYPE],
+      }),
+    ).rejects.toThrow(RawWhereError);
+
+    // Mid-walk error after minting leaf 1 must revoke leaf 1 immediately (no leak).
+    await expect(
+      capturedHook({
+        model: 'Event',
+        args: { where: { AND: [leaf, { title: cap('42') }] } },
+        query: async () => {},
+      }),
+    ).rejects.toThrow(RawWhereError);
+    expect(activeCapabilityCount(client)).toBe(0);
+
+    // Ordinary non-UUID strings starting with __prw_cap_ are NOT falsely rejected.
+    await capturedHook({
+      model: 'Event',
+      args: { where: { title: `${CAPABILITY_PREFIX}docs` } },
+      query: async () => {},
+    });
+
+    // Detached leaf placed under the wrong field name throws pattern_mismatch.
+    await expect(
+      capturedHook({
+        model: 'Event',
+        args: { where: { email: leaf.id } },
+        query: async () => {},
+      }),
+    ).rejects.toThrow(/anchored on 'id' was placed under field 'email'/);
+
+    // Non-model operations (e.g. $queryRaw) and non-predicate clauses (omit, select: leaf) reject leaves immediately.
+    await expect(
+      capturedHook({
+        args: [leaf],
+        query: async () => {},
+      }),
+    ).rejects.toThrow(/not permitted in this Prisma operation clause/);
+    await expect(
+      capturedHook({
+        model: 'Event',
+        args: { omit: leaf, data: { title: 'x' } },
+        query: async () => {},
+      }),
+    ).rejects.toThrow(/not permitted in this Prisma operation clause/);
+    await expect(
+      capturedHook({
+        model: 'Event',
+        args: { select: leaf },
+        query: async () => {},
+      }),
+    ).rejects.toThrow(/not permitted in this Prisma operation clause/);
+    expect(activeCapabilityCount(client)).toBe(0);
+
+    // __proto__ inside args is preserved as an own key rather than mutating lowered prototype.
+    const protoArgs = {
+      where: {
+        AND: [leaf, JSON.parse('{"__proto__":{"title":"injected"}}') as Record<string, unknown>],
       },
-      'mysql',
-    );
-    expect(mysqlDate.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'datetime' });
-
-    const sqliteDate = spliceQuery(
-      {
-        sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
-        args: [dateLeaf.id.equals],
-        argTypes,
+    };
+    await capturedHook({
+      model: 'Event',
+      args: protoArgs,
+      query: async (loweredArgs) => {
+        const second = (loweredArgs as { where: { AND: Array<Record<string, unknown>> } }).where
+          .AND[1];
+        expect(second).toBeDefined();
+        expect(second?.title).toBeUndefined();
+        expect(second && Object.hasOwn(second, '__proto__')).toBe(true);
       },
-      'sqlite',
-    );
-    expect(sqliteDate.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'datetime' });
-
-    const arrayLeaf = rawWhere(Prisma.sql`${self}.${identifier('tags')} && ${['a']}`);
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Event` WHERE `app`.`Event`.`id` = ?',
-            args: [arrayLeaf.id.equals],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'invalid_value',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
-            args: [arrayLeaf.id.equals],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'invalid_value',
-    );
-
-    const decimalLeaf = rawWhere(
-      Prisma.sql`${self}.${identifier('budget')} > ${new Prisma.Decimal('10.50')}`,
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
-            args: [decimalLeaf.id.equals],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'invalid_value',
-    );
-
-    const hugeBigIntLeaf = rawWhere(
-      Prisma.sql`${self}.${identifier('views')} > ${9223372036854775808n}`,
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
-            args: [hugeBigIntLeaf.id.equals],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'invalid_value',
-    );
-  });
-
-  test('blocks unclosed block comments in final chunk, SQLite digit-named params, MySQL ON DUPLICATE KEY UPDATE, non-filter clauses, and comment-forged anchors', () => {
-    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
-
-    const unclosedBlock = rawWhere({ strings: ['1 = 1 /* unclosed'], values: [] });
-    const nestedUnclosed = rawWhere({ strings: ['1 = 1 /* /* */'], values: [] });
-    for (const [provider, sql] of [
-      ['postgres', 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1'],
-      ['mysql', 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?'],
-      ['sqlite', 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?'],
-    ] as const) {
-      expectRawWhereError(
-        () => spliceQuery({ sql, args: [unclosedBlock.id.equals], argTypes }, provider),
-        'invalid_fragment',
-      );
-    }
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
-            args: [nestedUnclosed.id.equals],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'invalid_fragment',
-    );
-
-    const validLeaf = rawWhere(Prisma.sql`${self}.${identifier('x')} = ${1}`);
-    for (const paramToken of [':1', '$1', '@1']) {
-      expectRawWhereError(
-        () =>
-          spliceQuery(
-            {
-              sql: `SELECT * FROM \`main\`.\`Deal\` WHERE \`main\`.\`Deal\`.\`a\` = ${paramToken} AND \`main\`.\`Deal\`.\`id\` = ?`,
-              args: [validLeaf.id.equals],
-              argTypes,
-            },
-            'sqlite',
-          ),
-        'pattern_mismatch',
-      );
-      const badFragment = rawWhere({ strings: [`1 = ${paramToken}`], values: [] });
-      expectRawWhereError(
-        () =>
-          spliceQuery(
-            {
-              sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
-              args: [badFragment.id.equals],
-              argTypes,
-            },
-            'sqlite',
-          ),
-        'invalid_fragment',
-      );
-    }
-
-    const mysqlExecCommentFragment = rawWhere({ strings: ['/*!50000 1 = 1 */'], values: [] });
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
-            args: [mysqlExecCommentFragment.id.equals],
-            argTypes,
-          },
-          'mysql',
-        ),
-      'invalid_fragment',
-    );
-
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'INSERT INTO `app`.`Deal` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `app`.`Deal`.`id` = ?',
-            args: ['d-1', 'Acme', validLeaf.id.equals],
-            argTypes: [
-              { arity: 'scalar', scalarType: 'string' },
-              { arity: 'scalar', scalarType: 'string' },
-              { arity: 'scalar', scalarType: 'string' },
-            ],
-          },
-          'mysql',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT "public"."Deal"."id" = $1 FROM "public"."Deal"',
-            args: [validLeaf.id.equals],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'UPDATE "public"."Deal" SET "name" = \'x\' WHERE "public"."Deal"."tier" = 1 RETURNING "public"."Deal"."id" = $1',
-            args: [validLeaf.id.equals],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM "public"."Deal" WHERE -- "public"."Deal"."id" = \n $1',
-            args: [validLeaf.id.equals],
-            argTypes,
-          },
-          'postgres',
-        ),
-      'pattern_mismatch',
-    );
-    expectRawWhereError(
-      () =>
-        spliceQuery(
-          {
-            sql: 'SELECT * FROM `main`.`Deal` WHERE -- `main`.`Deal`.`id` = \n ?',
-            args: [validLeaf.id.equals],
-            argTypes,
-          },
-          'sqlite',
-        ),
-      'pattern_mismatch',
-    );
+    });
+    expect(activeCapabilityCount(client)).toBe(0);
   });
 });

@@ -3,22 +3,35 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PrismaMariaDb } from '@prisma/adapter-mariadb';
 import { createDB } from 'mysql-memory-server';
-import { createRawWhereAdapter, identifier, rawWhere, self } from '../src/index';
 import {
-  assertProviderCapability,
+  column,
+  identifier,
+  type RawWhereClient,
+  rawWhere,
+  self,
+  withRawWhere,
+} from '../src/index';
+import {
+  assertRawWhereClientProvider,
   assertRelationTwoValuedLogic,
-  assertUpdateSetSentinelRefused,
+  assertUpdateDataLeafRefused,
   execDdl,
+  seedRelationalData,
 } from './fixtures/sqlAssertions';
 import { Prisma, PrismaClient } from './fixtures-mysql/generated/client';
 
 const MYSQL_VERSION = '8.4.11';
 const DDL = readFileSync(join(import.meta.dir, 'fixtures-mysql/generated/schema.sql'), 'utf8');
 
+const MYSQL_META: Record<string, Prisma.NullableJsonNullValueInput | Prisma.InputJsonValue> = {
+  'ev-over': { tier: 'gold', flags: ['vip'] },
+  'ev-under': { tier: 'free' },
+  'ev-null': Prisma.JsonNull,
+};
+
 describe('MySQL real mysqld + Prisma 7 + PrismaMariaDb integration', () => {
   let db: Awaited<ReturnType<typeof createDB>>;
-  let prisma: PrismaClient;
-  let doublePrisma: PrismaClient;
+  let prisma: RawWhereClient<PrismaClient>;
   let plainPrisma: PrismaClient;
 
   beforeAll(async () => {
@@ -31,94 +44,37 @@ describe('MySQL real mysqld + Prisma 7 + PrismaMariaDb integration', () => {
       connectionLimit: 5,
     };
 
-    prisma = new PrismaClient({ adapter: createRawWhereAdapter(new PrismaMariaDb(config)) });
-    doublePrisma = new PrismaClient({
-      adapter: createRawWhereAdapter(createRawWhereAdapter(new PrismaMariaDb(config))),
-    });
+    prisma = withRawWhere(new PrismaMariaDb(config), (adapter) => new PrismaClient({ adapter }));
     plainPrisma = new PrismaClient({ adapter: new PrismaMariaDb(config) });
 
     await execDdl(prisma, DDL);
-
-    await prisma.organization.createMany({
-      data: [
-        { id: 'org-1', name: 'Acme', tier: 2 },
-        { id: 'org-2', name: 'Beta', tier: 1 },
-      ],
-    });
-
-    await prisma.event.createMany({
-      data: [
-        {
-          id: 'ev-over',
-          organizationId: 'org-1',
-          sponsorId: 'org-2',
-          title: 'Over Budget',
-          startsAt: new Date('2026-06-10T12:00:00.000Z'),
-          endsAt: new Date('2026-06-11T12:00:00.000Z'),
-          budget: new Prisma.Decimal('100.00'),
-          spent: new Prisma.Decimal('150.50'),
-          views: 9007199254740993n,
-          active: true,
-          meta: { tier: 'gold', flags: ['vip'] },
-          payload: Buffer.from([1, 2, 3]),
-        },
-        {
-          id: 'ev-under',
-          organizationId: 'org-1',
-          sponsorId: null,
-          title: 'Under Budget',
-          startsAt: new Date('2026-06-20T12:00:00.000Z'),
-          endsAt: new Date('2026-06-21T12:00:00.000Z'),
-          budget: new Prisma.Decimal('200.00'),
-          spent: new Prisma.Decimal('50.00'),
-          views: 10n,
-          active: false,
-          meta: { tier: 'free' },
-          payload: Buffer.from([4, 5]),
-        },
-        {
-          id: 'ev-null',
-          organizationId: 'org-2',
-          sponsorId: 'org-1',
-          title: 'Nullable Metrics',
-          startsAt: new Date('2026-06-15T12:00:00.000Z'),
-          endsAt: null,
-          budget: null,
-          spent: null,
-          views: null,
-          active: true,
-          meta: Prisma.JsonNull,
-          payload: null,
-        },
-      ],
-    });
-
-    await prisma.task.createMany({
-      data: [
-        { id: 't-1', eventId: 'ev-over', title: 'Urgent', priority: 10, done: false },
-        { id: 't-2', eventId: 'ev-over', title: 'Normal', priority: 5, done: true },
-        { id: 't-3', eventId: 'ev-under', title: 'Low', priority: 2, done: true },
-      ],
-    });
+    await seedRelationalData(prisma, (event) => ({
+      ...event,
+      budget: event.budget === null ? null : new Prisma.Decimal(event.budget.toFixed(2)),
+      spent:
+        event.spent === null
+          ? null
+          : new Prisma.Decimal(event.id === 'ev-over' ? '150.50' : event.spent.toFixed(2)),
+      meta: MYSQL_META[event.id] ?? Prisma.JsonNull,
+    }));
   }, 60_000);
 
   afterAll(async () => {
     await prisma?.$disconnect();
-    await doublePrisma?.$disconnect();
     await plainPrisma?.$disconnect();
     await db?.stop();
   });
 
   test('provider-aware isRawWhereClient distinguishes wrapped mysql, extensions, transactions, and plain clients', async () => {
-    await assertProviderCapability(prisma, plainPrisma, 'mysql');
+    await assertRawWhereClientProvider(prisma, plainPrisma, 'mysql');
   });
 
-  test('column comparisons, identifier(), Date, Decimal, BigInt, Boolean, Bytes, JSON, and multiple sentinels', async () => {
-    const rows = await doublePrisma.event.findMany({
+  test('column comparisons, identifier(), Date, Decimal, BigInt, Boolean, Bytes, JSON, and multiple leaves', async () => {
+    const rows = await prisma.event.findMany({
       where: {
         organizationId: 'org-1',
         AND: [
-          rawWhere(Prisma.sql`${self}.${identifier('spent')} > ${self}.${identifier('budget')}`),
+          rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`),
           rawWhere(
             Prisma.sql`${self}.${identifier('startsAt')} = ${new Date('2026-06-10T12:00:00.000Z')} AND ${self}.${identifier('spent')} = ${new Prisma.Decimal('150.50')} AND ${self}.${identifier('views')} = ${9007199254740993n} AND ${self}.${identifier('active')} = ${true} AND ${self}.${identifier('payload')} = ${new Uint8Array([1, 2, 3])} AND JSON_CONTAINS(${self}.${identifier('meta')}, CAST(${{ tier: 'gold' }} AS JSON))`,
           ),
@@ -133,7 +89,7 @@ describe('MySQL real mysqld + Prisma 7 + PrismaMariaDb integration', () => {
     await assertRelationTwoValuedLogic(prisma, Prisma.sql);
   });
 
-  test('updateMany, deleteMany, $extends, $transaction, and SET sentinel refusal', async () => {
+  test('updateMany, deleteMany, $extends, $transaction, and update data leaf refusal', async () => {
     const ext = prisma.$extends({});
     const updated = await ext.event.updateMany({
       where: rawWhere(Prisma.sql`${self}.${identifier('spent')} > ${self}.${identifier('budget')}`),
@@ -148,6 +104,6 @@ describe('MySQL real mysqld + Prisma 7 + PrismaMariaDb integration', () => {
       expect(deleted.count).toBe(1);
     });
 
-    await assertUpdateSetSentinelRefused(prisma, Prisma.sql);
+    await assertUpdateDataLeafRefused(prisma, Prisma.sql);
   });
 });

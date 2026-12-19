@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import * as api from '../src/index';
 
@@ -39,12 +39,17 @@ describe('verbs', () => {
 
   test('every internal verb module in docs/VERBS.md exists', () => {
     for (const modulePath of [
+      'src/tokens.ts',
+      'src/leaf.ts',
       'src/normalize.ts',
-      'src/sqlScan.ts',
-      'src/splice.ts',
-      'src/registry.ts',
+      'src/client.ts',
+      'src/rewrite.ts',
+      'src/dialects/postgres.ts',
+      'src/dialects/mysql.ts',
+      'src/dialects/sqlite.ts',
     ]) {
       expect(doc).toContain(`\`${modulePath}\``);
+      expect(existsSync(join(ROOT, modulePath))).toBe(true);
     }
   });
 });

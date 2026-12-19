@@ -3,77 +3,30 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PrismaLibSql } from '@prisma/adapter-libsql';
-import { createRawWhereAdapter, identifier, rawWhere, self } from '../src/index';
+import { activeCapabilityCount } from '../src/client';
 import {
-  assertProviderCapability,
+  column,
+  identifier,
+  type RawWhereClient,
+  RawWhereError,
+  rawWhere,
+  self,
+  withRawWhere,
+} from '../src/index';
+import {
+  assertRawWhereClientProvider,
   assertRelationTwoValuedLogic,
-  assertUpdateSetSentinelRefused,
+  assertUpdateDataLeafRefused,
   execDdl,
+  seedRelationalData,
 } from './fixtures/sqlAssertions';
 import { Prisma, PrismaClient } from './fixtures-sqlite/generated/client';
 
 const DDL = readFileSync(join(import.meta.dir, 'fixtures-sqlite/generated/schema.sql'), 'utf8');
+const exec = <T>(thenable: PromiseLike<T>): Promise<T> => Promise.resolve(thenable);
 
-const seedSqlite = async (prisma: PrismaClient): Promise<void> => {
-  await prisma.organization.createMany({
-    data: [
-      { id: 'org-1', name: 'Acme', tier: 2 },
-      { id: 'org-2', name: 'Beta', tier: 1 },
-    ],
-  });
-
-  await prisma.event.createMany({
-    data: [
-      {
-        id: 'ev-over',
-        organizationId: 'org-1',
-        sponsorId: 'org-2',
-        title: 'Over Budget',
-        startsAt: new Date('2026-06-10T12:00:00.000Z'),
-        endsAt: new Date('2026-06-11T12:00:00.000Z'),
-        budget: 100,
-        spent: 150,
-        views: 9007199254740993n,
-        active: true,
-        payload: Buffer.from([1, 2, 3]),
-      },
-      {
-        id: 'ev-under',
-        organizationId: 'org-1',
-        sponsorId: null,
-        title: 'Under Budget',
-        startsAt: new Date('2026-06-20T12:00:00.000Z'),
-        endsAt: new Date('2026-06-21T12:00:00.000Z'),
-        budget: 200,
-        spent: 50,
-        views: 10n,
-        active: false,
-        payload: Buffer.from([4, 5]),
-      },
-      {
-        id: 'ev-null',
-        organizationId: 'org-2',
-        sponsorId: 'org-1',
-        title: 'Nullable Metrics',
-        startsAt: new Date('2026-06-15T12:00:00.000Z'),
-        endsAt: null,
-        budget: null,
-        spent: null,
-        views: null,
-        active: true,
-        payload: null,
-      },
-    ],
-  });
-
-  await prisma.task.createMany({
-    data: [
-      { id: 't-1', eventId: 'ev-over', title: 'Urgent', priority: 10, done: false },
-      { id: 't-2', eventId: 'ev-over', title: 'Normal', priority: 5, done: true },
-      { id: 't-3', eventId: 'ev-under', title: 'Low', priority: 2, done: true },
-    ],
-  });
-
+const seedSqlite = async (prisma: RawWhereClient<PrismaClient>): Promise<void> => {
+  await seedRelationalData(prisma);
   await prisma.flagRecord.createMany({
     data: [
       { id: 'f-1', flag: 1, true: 0 },
@@ -84,14 +37,16 @@ const seedSqlite = async (prisma: PrismaClient): Promise<void> => {
 
 describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
   let tmpDir: string;
-  let prisma: PrismaClient;
+  let prisma: RawWhereClient<PrismaClient>;
   let plainPrisma: PrismaClient;
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'prw-sqlite-'));
     const dbUrl = `file:${join(tmpDir, 'main.db')}`;
-    const adapter = createRawWhereAdapter(new PrismaLibSql({ url: dbUrl, intMode: 'bigint' }));
-    prisma = new PrismaClient({ adapter });
+    prisma = withRawWhere(
+      new PrismaLibSql({ url: dbUrl, intMode: 'bigint' }),
+      (adapter) => new PrismaClient({ adapter }),
+    );
     await execDdl(prisma, DDL);
     await seedSqlite(prisma);
 
@@ -107,15 +62,15 @@ describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
   });
 
   test('provider-aware isRawWhereClient distinguishes wrapped sqlite, extensions, transactions, and plain clients', async () => {
-    await assertProviderCapability(prisma, plainPrisma, 'sqlite');
+    await assertRawWhereClientProvider(prisma, plainPrisma, 'sqlite');
   });
 
-  test('column comparisons, identifier(), Date (iso8601), BigInt, Boolean, Bytes, and multiple sentinels', async () => {
+  test('column comparisons, identifier(), Date (iso8601), BigInt, Boolean, Bytes, and multiple leaves', async () => {
     const overBudget = await prisma.event.findMany({
       where: {
         organizationId: 'org-1',
         AND: [
-          rawWhere(Prisma.sql`${self}.${identifier('spent')} > ${self}.${identifier('budget')}`),
+          rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`),
           rawWhere(
             Prisma.sql`${self}.${identifier('startsAt')} = ${new Date('2026-06-10T12:00:00.000Z')} AND ${self}.${identifier('views')} = ${9007199254740993n} AND ${self}.${identifier('active')} = ${true} AND ${self}.${identifier('payload')} = ${new Uint8Array([1, 2, 3])}`,
           ),
@@ -127,10 +82,10 @@ describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
   });
 
   test('unixepoch-ms timestampFormat matches Date parameters accurately', async () => {
-    const msAdapter = createRawWhereAdapter(
+    const msPrisma = withRawWhere(
       new PrismaLibSql({ url: ':memory:', intMode: 'bigint' }, { timestampFormat: 'unixepoch-ms' }),
+      (adapter) => new PrismaClient({ adapter }),
     );
-    const msPrisma = new PrismaClient({ adapter: msAdapter });
     try {
       await execDdl(msPrisma, DDL);
       await seedSqlite(msPrisma);
@@ -146,8 +101,6 @@ describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
   });
 
   test('COALESCE((pred), 0) avoids SQLite column-named-true bug under NOT and preserves 2VL across NOT, every, none, some, isNot', async () => {
-    // Regression: table has a column literally named `true` set to 0/NULL.
-    // `NOT ((flag = 1) IS TRUE)` would return f-1; `NOT COALESCE((flag = 1), 0)` returns f-2.
     const negatedFlags = await prisma.flagRecord.findMany({
       where: {
         NOT: rawWhere(Prisma.sql`${self}.${identifier('flag')} = ${1}`),
@@ -159,12 +112,114 @@ describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
     await assertRelationTwoValuedLogic(prisma, Prisma.sql);
   });
 
-  test('updateMany, deleteMany, $extends, $transaction, double-wrap, and SET sentinel refusal', async () => {
-    const txUrl = `file:${join(tmpDir, 'tx.db')}`;
-    const doubleAdapter = createRawWhereAdapter(
-      createRawWhereAdapter(new PrismaLibSql({ url: txUrl, intMode: 'bigint' })),
+  test('SQLite CR line comments, numeric/unicode named params, and trailing-digit placeholder adjacency all fail closed before modifying rows', async () => {
+    const crWhere = rawWhere(Prisma.sql`1 = 1 -- note\r AND id = ${'f-1'}`);
+    await expect(exec(prisma.flagRecord.deleteMany({ where: crWhere }))).rejects.toThrow(
+      /unterminated line comment/i,
     );
-    const db = new PrismaClient({ adapter: doubleAdapter });
+
+    const dollarParamWhere = rawWhere(Prisma.sql`flag = $1 OR ${1} IS NULL`);
+    await expect(
+      exec(prisma.flagRecord.updateMany({ where: dollarParamWhere, data: { true: 4 } })),
+    ).rejects.toThrow(/bare parameter placeholder '\$1'/i);
+
+    for (const badParam of [
+      rawWhere(Prisma.sql`flag = $::name OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = @::name OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = #name OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = :$ OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = @$ OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = #$ OR ${2} IS NULL`),
+      rawWhere(Prisma.sql`flag = $$ OR ${2} IS NULL`),
+    ]) {
+      await expect(
+        exec(prisma.flagRecord.updateMany({ where: badParam, data: { true: 7 } })),
+      ).rejects.toThrow(/bare parameter placeholder/i);
+    }
+
+    const adjacentDigitWhere = rawWhere(Prisma.sql`flag = ${1}1`);
+    await expect(
+      exec(prisma.flagRecord.updateMany({ where: adjacentDigitWhere, data: { true: 2 } })),
+    ).rejects.toThrow(/cannot be immediately followed by a digit/i);
+
+    // Discarded capability placements (`omit: leaf`) and `.in` extraction fail closed before modifying rows.
+    const validLeaf = rawWhere(Prisma.sql`flag = ${2}`);
+    await expect(
+      exec(
+        prisma.flagRecord.updateManyAndReturn({
+          omit: validLeaf as unknown as Record<string, boolean>,
+          data: { true: 7 },
+        }),
+      ),
+    ).rejects.toThrow(/not permitted in this Prisma operation clause/i);
+    expect(() => validLeaf.id.in).toThrow(RawWhereError);
+
+    // Zero rows deleted or modified across all three rejected queries
+    const rows = await prisma.flagRecord.findMany({ orderBy: { id: 'asc' } });
+    expect(rows).toEqual([
+      { id: 'f-1', flag: 1, true: 0 },
+      { id: 'f-2', flag: null, true: null },
+    ]);
+    expect(activeCapabilityCount(prisma)).toBe(0);
+  });
+
+  test('rejects unpaired client passed to withRawWhere and cleans up delayed async sibling in failed batch $transaction', async () => {
+    const rawFactory = new PrismaLibSql({ url: ':memory:', intMode: 'bigint' });
+    const existingBase = new PrismaClient({ adapter: rawFactory });
+    try {
+      expect(() => withRawWhere(rawFactory, () => existingBase)).toThrow(RawWhereError);
+    } finally {
+      await existingBase.$disconnect();
+    }
+
+    // Delayed async extension sibling in failed batch $transaction cannot leak after settlement.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const delayUrl = `file:${join(tmpDir, 'delay.db')}`;
+    const delayedClient = withRawWhere(
+      new PrismaLibSql({ url: delayUrl, intMode: 'bigint' }),
+      (adapter) =>
+        new PrismaClient({ adapter }).$extends({
+          name: 'delay-sibling',
+          query: {
+            flagRecord: {
+              async findMany({ args, query }) {
+                if (args.where && 'id' in args.where) await gate;
+                return query(args);
+              },
+            },
+          },
+        }),
+    );
+    try {
+      await execDdl(delayedClient, DDL);
+      const leaf = rawWhere(Prisma.sql`1 = 1`);
+      await expect(
+        delayedClient.$transaction([
+          delayedClient.flagRecord.findMany({ where: leaf }),
+          (
+            delayedClient.flagRecord.findMany as unknown as (args: Record<string, unknown>) => never
+          )({ select: { id: true }, include: {} }),
+        ]),
+      ).rejects.toThrow();
+
+      expect(activeCapabilityCount(delayedClient)).toBe(0);
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(activeCapabilityCount(delayedClient)).toBe(0);
+    } finally {
+      await delayedClient.$disconnect();
+    }
+  });
+
+  test('updateMany, deleteMany, $extends, $transaction, and update data leaf refusal', async () => {
+    const txUrl = `file:${join(tmpDir, 'tx.db')}`;
+    const db = withRawWhere(
+      new PrismaLibSql({ url: txUrl, intMode: 'bigint' }),
+      (adapter) => new PrismaClient({ adapter }),
+    );
     try {
       await execDdl(db, DDL);
       await seedSqlite(db);
@@ -193,7 +248,7 @@ describe('SQLite real Prisma 7 + PrismaLibSql integration', () => {
       const remaining = await db.event.findMany({ orderBy: { id: 'asc' } });
       expect(remaining.map((e) => e.id)).toEqual(['ev-null', 'ev-under']);
 
-      await assertUpdateSetSentinelRefused(db, Prisma.sql);
+      await assertUpdateDataLeafRefused(db, Prisma.sql);
     } finally {
       await db.$disconnect();
     }

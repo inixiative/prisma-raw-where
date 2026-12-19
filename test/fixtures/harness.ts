@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { createRawWhereAdapter } from '../../src/index';
+import { withRawWhere } from '../../src/index';
 import { PrismaClient } from './generated/client';
 
 const GENERATED = join(import.meta.dir, 'generated');
@@ -56,8 +56,10 @@ export const startTestHarness = async () => {
   await server.start();
 
   const connectionString = `postgresql://postgres@localhost/postgres?host=${dir}`;
-  const adapter = createRawWhereAdapter(new PrismaPg({ connectionString, max: 1 }));
-  const prisma = new PrismaClient({ adapter });
+  const prisma = withRawWhere(
+    new PrismaPg({ connectionString, max: 1 }),
+    (adapter) => new PrismaClient({ adapter }),
+  );
 
   const reset = async () => {
     await db.exec(`${TRUNCATE_SQL}${SEED_SQL}`);
