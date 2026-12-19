@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { RawWhereSpec } from './types';
+import { RawWhereError } from './errors';
+import type { RawWhereIdentifier, RawWhereSpec } from './types';
 
 /**
  * Unique marker interpolated into `Prisma.sql` wherever the current model's SQL
@@ -8,11 +9,47 @@ import type { RawWhereSpec } from './types';
  */
 export const self: unique symbol = Symbol.for('inixiative.prisma-raw-where.self') as never;
 
+const IDENTIFIER_BRAND = Symbol.for('inixiative.prisma-raw-where.identifier');
+
+type BrandedIdentifier = RawWhereIdentifier & {
+  readonly [IDENTIFIER_BRAND]: true;
+};
+
+/**
+ * Create a deferred SQL identifier token quoted for the executing adapter's provider
+ * at splice time (`"name"` on Postgres/SQLite, `` `name` `` on MySQL).
+ * Compose with `self` (`Prisma.sql\`${self}.${identifier('spent')} > ${self}.${identifier('budget')}\``)
+ * or use standalone for tables/columns in correlated subqueries.
+ */
+export const identifier = (name: string): RawWhereIdentifier => {
+  if (typeof name !== 'string' || !name.trim() || name.includes('\0')) {
+    throw new RawWhereError(
+      'invalid_value',
+      'identifier(name): name must be a non-empty string without NUL bytes',
+    );
+  }
+  const token: BrandedIdentifier = {
+    [IDENTIFIER_BRAND]: true,
+    kind: 'rawWhereIdentifier',
+    name,
+  };
+  return Object.freeze(token);
+};
+
+export const isRawWhereIdentifier = (value: unknown): value is RawWhereIdentifier =>
+  typeof value === 'object' &&
+  value !== null &&
+  (value as Partial<BrandedIdentifier>)[IDENTIFIER_BRAND] === true &&
+  typeof (value as Partial<BrandedIdentifier>).name === 'string';
+
 export const SENTINEL_PREFIX = '__prw_sentinel_';
 
-const REGISTRY_KEY = Symbol.for('inixiative.prisma-raw-where.registry');
+export const isSentinelString = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith(SENTINEL_PREFIX);
+
+const REGISTRY_KEY = Symbol.for('inixiative.prisma-raw-where.registry@2');
 // why: pin recent leaves by count AND minimum wall-clock TTL so burst concurrency (>2048 leaves
-// while earlier queries wait in pg.Pool) never evicts an in-flight sentinel before splicing.
+// while earlier queries wait in a driver pool) never evicts an in-flight sentinel before splicing.
 const PIN_RING_SIZE = 2048;
 const IN_FLIGHT_RETENTION_MS = 60_000;
 

@@ -1,6 +1,11 @@
 {
   "extends": "./tsconfig.json",
-  "exclude": ["dist", "test/fixtures/generated/**"],
+  "exclude": [
+    "dist",
+    "test/fixtures/generated/**",
+    "test/fixtures-sqlite/generated/**",
+    "test/fixtures-mysql/generated/**"
+  ],
   "include": ["src/**/*", "test/**/*"],
   "compilerOptions": {
     "types": ["bun"]

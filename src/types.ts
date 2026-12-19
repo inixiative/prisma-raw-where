@@ -1,4 +1,18 @@
-import type { ArgType, SqlDriverAdapterFactory } from '@prisma/driver-adapter-utils';
+import type { ArgType } from '@prisma/driver-adapter-utils';
+
+/**
+ * Prisma 7 driver-adapter SQL providers supported by `createRawWhereAdapter`.
+ */
+export type RawWhereProvider = 'postgres' | 'mysql' | 'sqlite';
+
+/**
+ * Branded deferred SQL identifier returned by `identifier(name)` and quoted
+ * according to the executing adapter's SQL provider at splice time.
+ */
+export type RawWhereIdentifier = {
+  readonly kind: 'rawWhereIdentifier';
+  readonly name: string;
+};
 
 /**
  * Any parameterized SQL template object carrying parallel `strings` and `values`
@@ -36,6 +50,7 @@ export type RawWhereLeaf<AnchorField extends string = 'id'> = {
 
 export type NormalizedParam =
   | { readonly kind: 'self' }
+  | { readonly kind: 'identifier'; readonly name: string }
   | { readonly kind: 'value'; readonly value: unknown; readonly argType: ArgType };
 
 export type RawWhereSpec = {
@@ -49,5 +64,3 @@ export type RawWhereSpec = {
 export type RawWherePredicate<Params, AnchorField extends string = 'id'> = (
   params: Params,
 ) => RawWhereLeaf<AnchorField>;
-
-export type RawWhereAdapterFactoryConstraint = SqlDriverAdapterFactory;

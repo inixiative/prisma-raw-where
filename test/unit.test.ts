@@ -9,6 +9,7 @@ import type {
 import {
   createRawWhereAdapter,
   defineRawWherePredicate,
+  identifier,
   isRawWhereClient,
   isRawWhereLeaf,
   RawWhereError,
@@ -16,9 +17,9 @@ import {
   rawWhere,
   self,
 } from '../src/index';
-import { isNegatedInWhere } from '../src/negation';
 import { rawWhereSpecForSentinel, SENTINEL_PREFIX } from '../src/registry';
 import { spliceQuery } from '../src/splice';
+import { analyzeSqlPosition } from '../src/sqlScan';
 import { Prisma } from './fixtures/generated/client';
 
 const expectRawWhereError = (fn: () => unknown, code: RawWhereErrorCode): void => {
@@ -146,7 +147,7 @@ describe('rawWhere validation and normalization', () => {
     expect(spec.params[1]).toEqual({
       kind: 'value',
       value: '2026-10-05T10:00:00.000Z',
-      argType: { arity: 'scalar', scalarType: 'string' },
+      argType: { arity: 'scalar', scalarType: 'datetime' },
     });
     expect(spec.params[3]).toEqual({
       kind: 'value',
@@ -176,7 +177,7 @@ describe('rawWhere validation and normalization', () => {
     expect(spec.params[13]).toEqual({
       kind: 'value',
       value: ['2026-10-05T10:00:00.000Z'],
-      argType: { arity: 'list', scalarType: 'string' },
+      argType: { arity: 'list', scalarType: 'datetime' },
     });
     expect(spec.params[15]).toEqual({
       kind: 'value',
@@ -231,42 +232,51 @@ describe('spliceQuery mechanics and edge cases', () => {
       args: ['ev-1'],
       argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'TEXT' }],
     };
-    expect(spliceQuery(query)).toBe(query);
+    expect(spliceQuery(query, 'postgres')).toBe(query);
   });
 
   test('scrubs live sentinel from nextArgs so Postgres logs never see it and double-splicing is idempotent', () => {
     const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
-    const once = spliceQuery({
-      sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1',
-      args: [leaf.id.equals],
-      argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
-    });
+    const once = spliceQuery(
+      {
+        sql: 'SELECT * FROM "public"."UuidRecord" WHERE "public"."UuidRecord"."id" = $1',
+        args: [leaf.id.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
+      },
+      'postgres',
+    );
 
     expect(once.args[0]).toBe('');
     expect(once.args[1]).toBe(10);
     expect(once.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'string' });
     // Second splice on already-spliced query is a clean no-op
-    expect(spliceQuery(once)).toBe(once);
+    expect(spliceQuery(once, 'postgres')).toBe(once);
   });
 
   test('throws unspliced_sentinel on unregistered sentinel (top-level and inside array)', () => {
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-          args: [`${SENTINEL_PREFIX}forged`],
-          argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'TEXT' }],
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+            args: [`${SENTINEL_PREFIX}forged`],
+            argTypes: [{ arity: 'scalar', scalarType: 'string', dbType: 'TEXT' }],
+          },
+          'postgres',
+        ),
       'unspliced_sentinel',
     );
 
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = ANY($1)',
-          args: [[`${SENTINEL_PREFIX}forged`]],
-          argTypes: [{ arity: 'list', scalarType: 'string', dbType: 'TEXT' }],
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = ANY($1)',
+            args: [[`${SENTINEL_PREFIX}forged`]],
+            argTypes: [{ arity: 'list', scalarType: 'string', dbType: 'TEXT' }],
+          },
+          'postgres',
+        ),
       'unspliced_sentinel',
     );
   });
@@ -312,16 +322,19 @@ describe('spliceQuery mechanics and edge cases', () => {
 
     for (const { sql, expectedSuffix } of cases) {
       const hasSecond = sql.includes('$2');
-      const out = spliceQuery({
-        sql,
-        args: hasSecond ? [sentinel, 5] : [sentinel],
-        argTypes: hasSecond
-          ? [
-              { arity: 'scalar', scalarType: 'string', dbType: 'UUID' },
-              { arity: 'scalar', scalarType: 'int' },
-            ]
-          : [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
-      });
+      const out = spliceQuery(
+        {
+          sql,
+          args: hasSecond ? [sentinel, 5] : [sentinel],
+          argTypes: hasSecond
+            ? [
+                { arity: 'scalar', scalarType: 'string', dbType: 'UUID' },
+                { arity: 'scalar', scalarType: 'int' },
+              ]
+            : [{ arity: 'scalar', scalarType: 'string', dbType: 'UUID' }],
+        },
+        'postgres',
+      );
       const opens = (out.sql.match(/\(/g) ?? []).length;
       const closes = (out.sql.match(/\)/g) ?? []).length;
       expect(opens).toBe(closes);
@@ -336,11 +349,14 @@ describe('spliceQuery mechanics and edge cases', () => {
       anchorField: 'weird',
       anchorColumn: 'a.b+c"d',
     });
-    const out = spliceQuery({
-      sql: 'SELECT * FROM "public"."T" WHERE "public"."T"."a.b+c""d" = $1',
-      args: [leaf.weird.equals],
-      argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-    });
+    const out = spliceQuery(
+      {
+        sql: 'SELECT * FROM "public"."T" WHERE "public"."T"."a.b+c""d" = $1',
+        args: [leaf.weird.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+      },
+      'postgres',
+    );
     expect(out.sql).toContain(`"public"."T"."note" = 'cost $$ and $& and $1'`);
   });
 
@@ -348,14 +364,17 @@ describe('spliceQuery mechanics and edge cases', () => {
     const leaf1 = rawWhere(Prisma.sql`${self}."title" <> '"public"."Event"."id" = $2'`);
     const leaf2 = rawWhere(Prisma.sql`${self}."views" > ${5}`);
 
-    const out = spliceQuery({
-      sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 AND "public"."Event"."id" = $2)',
-      args: [leaf1.id.equals, leaf2.id.equals],
-      argTypes: [
-        { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
-        { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
-      ],
-    });
+    const out = spliceQuery(
+      {
+        sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 AND "public"."Event"."id" = $2)',
+        args: [leaf1.id.equals, leaf2.id.equals],
+        argTypes: [
+          { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
+          { arity: 'scalar', scalarType: 'string', dbType: 'TEXT' },
+        ],
+      },
+      'postgres',
+    );
     expect(out.sql).toContain(`"public"."Event"."title" <> '"public"."Event"."id" = $2'`);
     expect(out.sql).toContain('"public"."Event"."views" > $3');
     expect(out.args).toEqual(['', '', 5]);
@@ -369,45 +388,57 @@ describe('spliceQuery mechanics and edge cases', () => {
     // Non-equality operator (<>, ILIKE)
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" <> $1',
-          args: [s],
-          argTypes,
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" <> $1',
+            args: [s],
+            argTypes,
+          },
+          'postgres',
+        ),
       'pattern_mismatch',
     );
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" ILIKE $1',
-          args: [s],
-          argTypes,
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" ILIKE $1',
+            args: [s],
+            argTypes,
+          },
+          'postgres',
+        ),
       'pattern_mismatch',
     );
     // Duplicate match
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 OR "public"."Event"."id" = $1)',
-          args: [s],
-          argTypes,
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Event" WHERE ("public"."Event"."id" = $1 OR "public"."Event"."id" = $1)',
+            args: [s],
+            argTypes,
+          },
+          'postgres',
+        ),
       'pattern_mismatch',
     );
     // Extra non-anchor reference to $1
     expectRawWhereError(
       () =>
-        spliceQuery({
-          sql: 'SELECT $1 FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-          args: [s],
-          argTypes,
-        }),
+        spliceQuery(
+          {
+            sql: 'SELECT $1 FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+            args: [s],
+            argTypes,
+          },
+          'postgres',
+        ),
       'pattern_mismatch',
     );
   });
 
-  test('isNegatedInWhere and conditional IS TRUE preserve indexes in positive WHERE and 2VL under boolean NOT', () => {
+  test('analyzeSqlPosition and conditional IS TRUE preserve indexes in positive WHERE and 2VL under boolean NOT', () => {
     const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
     const sentinel = leaf.id.equals;
     const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
@@ -438,8 +469,8 @@ describe('spliceQuery mechanics and edge cases', () => {
 
     for (const sql of positiveShapes) {
       const idx = sql.lastIndexOf('"."id" = $1');
-      expect(isNegatedInWhere(sql, idx)).toBe(false);
-      const out = spliceQuery({ sql, args: [sentinel], argTypes });
+      expect(analyzeSqlPosition(sql, idx, 'postgres').negated).toBe(false);
+      const out = spliceQuery({ sql, args: [sentinel], argTypes }, 'postgres');
       expect(out.sql).not.toContain('IS TRUE');
       expect(out.sql).toContain('($1::text IS NOT NULL AND (\n');
     }
@@ -470,8 +501,8 @@ describe('spliceQuery mechanics and edge cases', () => {
 
     for (const sql of negatedShapes) {
       const idx = sql.lastIndexOf('"."id" = $1');
-      expect(isNegatedInWhere(sql, idx)).toBe(true);
-      const out = spliceQuery({ sql, args: [sentinel], argTypes });
+      expect(analyzeSqlPosition(sql, idx, 'postgres').negated).toBe(true);
+      const out = spliceQuery({ sql, args: [sentinel], argTypes }, 'postgres');
       expect(out.sql).toContain('IS TRUE');
       expect(out.sql).toContain('($1::text IS NOT NULL AND ((\n');
     }
@@ -479,15 +510,29 @@ describe('spliceQuery mechanics and edge cases', () => {
 });
 
 describe('createRawWhereAdapter proxy contract', () => {
-  test('rejects non-postgres adapter factories immediately', () => {
-    const sqliteFactory = {
-      provider: 'sqlite',
-      adapterName: 'fake-sqlite',
+  test('rejects unsupported adapter factories (sqlserver) and accepts postgres, mysql, and sqlite with provider-aware isRawWhereClient', () => {
+    const mssqlFactory = {
+      provider: 'sqlserver',
+      adapterName: 'fake-mssql',
       connect: async () => ({}) as SqlDriverAdapter,
     } as unknown as SqlDriverAdapterFactory;
 
-    expectRawWhereError(() => createRawWhereAdapter(sqliteFactory), 'invalid_options');
-    expect(isRawWhereClient({ _engineConfig: { adapter: sqliteFactory } })).toBe(false);
+    expectRawWhereError(() => createRawWhereAdapter(mssqlFactory), 'invalid_options');
+    expect(isRawWhereClient({ _engineConfig: { adapter: mssqlFactory } })).toBe(false);
+
+    for (const provider of ['postgres', 'mysql', 'sqlite'] as const) {
+      const factory = {
+        provider,
+        adapterName: `fake-${provider}`,
+        connect: async () => ({}) as SqlDriverAdapter,
+      } as unknown as SqlDriverAdapterFactory;
+      const wrapped = createRawWhereAdapter(factory);
+      const fakeClient = { _engineConfig: { adapter: wrapped } };
+      expect(isRawWhereClient(fakeClient)).toBe(true);
+      expect(isRawWhereClient(fakeClient, provider)).toBe(true);
+      const other = provider === 'postgres' ? 'mysql' : 'postgres';
+      expect(isRawWhereClient(fakeClient, other)).toBe(false);
+    }
   });
 
   test('wraps queryRaw, executeRaw, startTransaction, connectToShadowDb, preserves #private fields, rejects asynchronously, and is double-wrap idempotent', async () => {
@@ -606,5 +651,509 @@ describe('createRawWhereAdapter proxy contract', () => {
       name: 'RawWhereError',
       code: 'unspliced_sentinel',
     });
+  });
+});
+
+describe('multi-provider splicing, identifier(), and lexical guards', () => {
+  test('identifier() validates inputs, rejects arrays, and quotes per provider at splice time', () => {
+    expectRawWhereError(() => identifier(''), 'invalid_value');
+    expectRawWhereError(() => identifier('   '), 'invalid_value');
+    expectRawWhereError(() => identifier('bad\0col'), 'invalid_value');
+    expectRawWhereError(() => identifier(123 as unknown as string), 'invalid_value');
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`${self}."x" = ANY(${[identifier('a')]})`),
+      'invalid_value',
+    );
+
+    const leaf = rawWhere(
+      Prisma.sql`${self}.${identifier('a.b"c`d')} > ${self}.${identifier('budget')}`,
+    );
+
+    const pg = spliceQuery(
+      {
+        sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
+        args: [leaf.id.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+      },
+      'postgres',
+    );
+    expect(pg.sql).toContain('"public"."Deal"."a.b""c`d" > "public"."Deal"."budget"');
+
+    const mysql = spliceQuery(
+      {
+        sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
+        args: [leaf.id.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+      },
+      'mysql',
+    );
+    expect(mysql.sql).toContain('`app`.`Deal`.`a.b"c``d` > `app`.`Deal`.`budget`');
+    expect(mysql.args).toEqual([]);
+    expect(mysql.argTypes).toEqual([]);
+
+    const sqlite = spliceQuery(
+      {
+        sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
+        args: [leaf.id.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+      },
+      'sqlite',
+    );
+    expect(sqlite.sql).toContain('`main`.`Deal`."a.b""c`d" > `main`.`Deal`."budget"');
+    expect(sqlite.args).toEqual([]);
+  });
+
+  test('allows token-only fragments and rejects reserved sentinel prefix in fragment parameters', () => {
+    const tokenOnly = rawWhere(Prisma.sql`${identifier('active')}`);
+    const out = spliceQuery(
+      {
+        sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
+        args: [tokenOnly.id.equals],
+        argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+      },
+      'sqlite',
+    );
+    expect(out.sql).toContain('"active"');
+
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`${self}."note" = ${`${SENTINEL_PREFIX}smuggled`}`),
+      'invalid_value',
+    );
+    expectRawWhereError(
+      () => rawWhere(Prisma.sql`${self}."tags" && ${[`${SENTINEL_PREFIX}smuggled`]}`),
+      'invalid_value',
+    );
+  });
+
+  test('positional splicing builds SQL, args, and argTypes in one forward pass and is double-splice idempotent', () => {
+    const leaf1 = rawWhere(
+      Prisma.sql`${self}.${identifier('spent')} > ${100} AND ${self}.${identifier('title')} <> ${'a?b'}`,
+    );
+    const leaf2 = rawWhere(Prisma.sql`${self}.${identifier('active')} = ${true}`);
+
+    for (const provider of ['mysql', 'sqlite'] as const) {
+      const sql =
+        provider === 'mysql'
+          ? 'SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE (`app`.`Deal`.`organizationId` = ? AND `app`.`Deal`.`id` = ? AND `app`.`Deal`.`tier` >= ? AND `app`.`Deal`.`id` = ? AND `app`.`Deal`.`title` <> ?)'
+          : 'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE (`main`.`Deal`.`organizationId` = ? AND `main`.`Deal`.`id` = ? AND `main`.`Deal`.`tier` >= ? AND `main`.`Deal`.`id` = ? AND `main`.`Deal`.`title` <> ?)';
+
+      const once = spliceQuery(
+        {
+          sql,
+          args: ['org-1', leaf1.id.equals, 2, leaf2.id.equals, 'skip'],
+          argTypes: [
+            { arity: 'scalar', scalarType: 'string' },
+            { arity: 'scalar', scalarType: 'string' },
+            { arity: 'scalar', scalarType: 'int' },
+            { arity: 'scalar', scalarType: 'string' },
+            { arity: 'scalar', scalarType: 'string' },
+          ],
+        },
+        provider,
+      );
+
+      expect(once.args).toEqual(['org-1', 100, 'a?b', 2, true, 'skip']);
+      expect(once.argTypes).toEqual([
+        { arity: 'scalar', scalarType: 'string' },
+        { arity: 'scalar', scalarType: 'int' },
+        { arity: 'scalar', scalarType: 'string' },
+        { arity: 'scalar', scalarType: 'int' },
+        { arity: 'scalar', scalarType: 'boolean' },
+        { arity: 'scalar', scalarType: 'string' },
+      ]);
+      expect(once.sql).not.toContain('IS NOT NULL');
+      expect(spliceQuery(once, provider)).toBe(once);
+    }
+  });
+
+  test('uses COALESCE(..., 0) under SQLite NOT and IS TRUE under MySQL NOT while respecting provider lexing', () => {
+    const leaf = rawWhere(Prisma.sql`${self}.${identifier('flag')} = ${1}`);
+    const sentinel = leaf.id.equals;
+    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
+
+    // SQLite: negated wraps in COALESCE(..., 0), positive stays bare, [col] and `col` are opaque
+    const sqliteNeg =
+      'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE (NOT `main`.`Deal`.`id` = ?)';
+    const sqliteNegOut = spliceQuery({ sql: sqliteNeg, args: [sentinel], argTypes }, 'sqlite');
+    expect(sqliteNegOut.sql).toContain('COALESCE((\n`main`.`Deal`."flag" = ?\n), 0)');
+    expect(sqliteNegOut.sql).not.toContain('IS TRUE');
+
+    const sqlitePos =
+      'SELECT `main`.`Deal`.`id` FROM `main`.`Deal` WHERE ([NOT] = 1 AND `main`.`Deal`.`id` = ?)';
+    const sqlitePosOut = spliceQuery({ sql: sqlitePos, args: [sentinel], argTypes }, 'sqlite');
+    expect(sqlitePosOut.sql).not.toContain('COALESCE');
+
+    // MySQL: negated wraps in IS TRUE, `a--b` is arithmetic (not comment), # is comment, \' escapes quote
+    const mysqlNeg =
+      "SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE (`app`.`Deal`.`note` = 'it\\'s NOT' AND `app`.`Deal`.`a`--`app`.`Deal`.`b` > 0 AND NOT `app`.`Deal`.`id` = ?)";
+    const mysqlNegOut = spliceQuery({ sql: mysqlNeg, args: [sentinel], argTypes }, 'mysql');
+    expect(mysqlNegOut.sql).toContain('IS TRUE');
+
+    const mysqlHashPos =
+      'SELECT `app`.`Deal`.`id` FROM `app`.`Deal` WHERE # NOT\n`app`.`Deal`.`id` = ?';
+    const mysqlHashOut = spliceQuery({ sql: mysqlHashPos, args: [sentinel], argTypes }, 'mysql');
+    expect(mysqlHashOut.sql).not.toContain('IS TRUE');
+  });
+
+  test('rejects unsupported placeholders, executable comments, unclosed quotes, SET/VALUES clauses, and provider-incompatible params', () => {
+    const leaf = rawWhere(Prisma.sql`${self}.${identifier('x')} = ${1}`);
+    const sentinel = leaf.id.equals;
+    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
+
+    // SQLite numbered & named placeholders
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?1',
+            args: [sentinel],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`a` = :foo AND `main`.`Deal`.`id` = ?',
+            args: [sentinel],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'pattern_mismatch',
+    );
+
+    // MySQL executable comments
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE /*!50000 NOT */ `app`.`Deal`.`id` = ?',
+            args: [sentinel],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE /*M! NOT */ `app`.`Deal`.`id` = ?',
+            args: [sentinel],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'pattern_mismatch',
+    );
+
+    // Sentinel inside UPDATE SET clause (even if qualified)
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'UPDATE `app`.`Deal` SET `app`.`Deal`.`id` = ? WHERE `app`.`Deal`.`tier` = ?',
+            args: [sentinel, 1],
+            argTypes: [
+              { arity: 'scalar', scalarType: 'string' },
+              { arity: 'scalar', scalarType: 'int' },
+            ],
+          },
+          'mysql',
+        ),
+      'pattern_mismatch',
+    );
+
+    // Fragment raw placeholder & unclosed quote / comment
+    const rawPlaceholderLeaf = rawWhere(Prisma.sql`${self}.${identifier('x')} > ?`);
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
+            args: [rawPlaceholderLeaf.id.equals],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'invalid_fragment',
+    );
+
+    const rawPgPlaceholder = rawWhere(Prisma.sql`${self}."x" > $1`);
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
+            args: [rawPgPlaceholder.id.equals],
+            argTypes,
+          },
+          'postgres',
+        ),
+      'invalid_fragment',
+    );
+
+    const unclosedQuote = rawWhere({ strings: ["'unclosed ", "'"], values: [1] });
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
+            args: [unclosedQuote.id.equals],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'invalid_fragment',
+    );
+
+    const unclosedLineComment = rawWhere({ strings: ['-- comment ', ' = 1'], values: [1] });
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
+            args: [unclosedLineComment.id.equals],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'invalid_fragment',
+    );
+
+    // Provider-specific Date ArgType + Array/Decimal/BigInt64 guards
+    const dateLeaf = rawWhere(
+      Prisma.sql`${self}.${identifier('startsAt')} >= ${new Date('2026-10-05T10:00:00Z')}`,
+    );
+    const pgDate = spliceQuery(
+      {
+        sql: 'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+        args: [dateLeaf.id.equals],
+        argTypes,
+      },
+      'postgres',
+    );
+    expect(pgDate.argTypes[1]).toEqual({ arity: 'scalar', scalarType: 'string' });
+
+    const mysqlDate = spliceQuery(
+      {
+        sql: 'SELECT * FROM `app`.`Event` WHERE `app`.`Event`.`id` = ?',
+        args: [dateLeaf.id.equals],
+        argTypes,
+      },
+      'mysql',
+    );
+    expect(mysqlDate.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'datetime' });
+
+    const sqliteDate = spliceQuery(
+      {
+        sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
+        args: [dateLeaf.id.equals],
+        argTypes,
+      },
+      'sqlite',
+    );
+    expect(sqliteDate.argTypes[0]).toEqual({ arity: 'scalar', scalarType: 'datetime' });
+
+    const arrayLeaf = rawWhere(Prisma.sql`${self}.${identifier('tags')} && ${['a']}`);
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Event` WHERE `app`.`Event`.`id` = ?',
+            args: [arrayLeaf.id.equals],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'invalid_value',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
+            args: [arrayLeaf.id.equals],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
+
+    const decimalLeaf = rawWhere(
+      Prisma.sql`${self}.${identifier('budget')} > ${new Prisma.Decimal('10.50')}`,
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
+            args: [decimalLeaf.id.equals],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
+
+    const hugeBigIntLeaf = rawWhere(
+      Prisma.sql`${self}.${identifier('views')} > ${9223372036854775808n}`,
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Event` WHERE `main`.`Event`.`id` = ?',
+            args: [hugeBigIntLeaf.id.equals],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'invalid_value',
+    );
+  });
+
+  test('blocks unclosed block comments in final chunk, SQLite digit-named params, MySQL ON DUPLICATE KEY UPDATE, non-filter clauses, and comment-forged anchors', () => {
+    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
+
+    const unclosedBlock = rawWhere({ strings: ['1 = 1 /* unclosed'], values: [] });
+    const nestedUnclosed = rawWhere({ strings: ['1 = 1 /* /* */'], values: [] });
+    for (const [provider, sql] of [
+      ['postgres', 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1'],
+      ['mysql', 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?'],
+      ['sqlite', 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?'],
+    ] as const) {
+      expectRawWhereError(
+        () => spliceQuery({ sql, args: [unclosedBlock.id.equals], argTypes }, provider),
+        'invalid_fragment',
+      );
+    }
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Deal" WHERE "public"."Deal"."id" = $1',
+            args: [nestedUnclosed.id.equals],
+            argTypes,
+          },
+          'postgres',
+        ),
+      'invalid_fragment',
+    );
+
+    const validLeaf = rawWhere(Prisma.sql`${self}.${identifier('x')} = ${1}`);
+    for (const paramToken of [':1', '$1', '@1']) {
+      expectRawWhereError(
+        () =>
+          spliceQuery(
+            {
+              sql: `SELECT * FROM \`main\`.\`Deal\` WHERE \`main\`.\`Deal\`.\`a\` = ${paramToken} AND \`main\`.\`Deal\`.\`id\` = ?`,
+              args: [validLeaf.id.equals],
+              argTypes,
+            },
+            'sqlite',
+          ),
+        'pattern_mismatch',
+      );
+      const badFragment = rawWhere({ strings: [`1 = ${paramToken}`], values: [] });
+      expectRawWhereError(
+        () =>
+          spliceQuery(
+            {
+              sql: 'SELECT * FROM `main`.`Deal` WHERE `main`.`Deal`.`id` = ?',
+              args: [badFragment.id.equals],
+              argTypes,
+            },
+            'sqlite',
+          ),
+        'invalid_fragment',
+      );
+    }
+
+    const mysqlExecCommentFragment = rawWhere({ strings: ['/*!50000 1 = 1 */'], values: [] });
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `app`.`Deal` WHERE `app`.`Deal`.`id` = ?',
+            args: [mysqlExecCommentFragment.id.equals],
+            argTypes,
+          },
+          'mysql',
+        ),
+      'invalid_fragment',
+    );
+
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'INSERT INTO `app`.`Deal` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `app`.`Deal`.`id` = ?',
+            args: ['d-1', 'Acme', validLeaf.id.equals],
+            argTypes: [
+              { arity: 'scalar', scalarType: 'string' },
+              { arity: 'scalar', scalarType: 'string' },
+              { arity: 'scalar', scalarType: 'string' },
+            ],
+          },
+          'mysql',
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT "public"."Deal"."id" = $1 FROM "public"."Deal"',
+            args: [validLeaf.id.equals],
+            argTypes,
+          },
+          'postgres',
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'UPDATE "public"."Deal" SET "name" = \'x\' WHERE "public"."Deal"."tier" = 1 RETURNING "public"."Deal"."id" = $1',
+            args: [validLeaf.id.equals],
+            argTypes,
+          },
+          'postgres',
+        ),
+      'pattern_mismatch',
+    );
+
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM "public"."Deal" WHERE -- "public"."Deal"."id" = \n $1',
+            args: [validLeaf.id.equals],
+            argTypes,
+          },
+          'postgres',
+        ),
+      'pattern_mismatch',
+    );
+    expectRawWhereError(
+      () =>
+        spliceQuery(
+          {
+            sql: 'SELECT * FROM `main`.`Deal` WHERE -- `main`.`Deal`.`id` = \n ?',
+            args: [validLeaf.id.equals],
+            argTypes,
+          },
+          'sqlite',
+        ),
+      'pattern_mismatch',
+    );
   });
 });

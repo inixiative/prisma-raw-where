@@ -1,6 +1,10 @@
 {
   "extends": ["@inixiative/config/biome/base.json"],
   "files": {
-    "includes": ["!test/fixtures/generated"]
+    "includes": [
+      "!test/fixtures/generated",
+      "!test/fixtures-sqlite/generated",
+      "!test/fixtures-mysql/generated"
+    ]
   }
 }

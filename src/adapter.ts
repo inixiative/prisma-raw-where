@@ -2,26 +2,42 @@ import type {
   SqlDriverAdapter,
   SqlDriverAdapterFactory,
   SqlQuery,
+  SqlQueryable,
   Transaction,
 } from '@prisma/driver-adapter-utils';
 import { RawWhereError } from './errors';
 import { spliceQuery } from './splice';
+import type { RawWhereProvider } from './types';
 
-const WRAPPED_ADAPTERS_KEY = Symbol.for('inixiative.prisma-raw-where.wrappedAdapters@1');
+const SUPPORTED_PROVIDERS: ReadonlySet<string> = new Set<RawWhereProvider>([
+  'postgres',
+  'mysql',
+  'sqlite',
+]);
 
-const wrappedAdapters = (): WeakSet<object> => {
-  const root = globalThis as Record<symbol, WeakSet<object> | undefined>;
-  root[WRAPPED_ADAPTERS_KEY] ??= new WeakSet<object>();
+const isSupportedProvider = (provider: unknown): provider is RawWhereProvider =>
+  typeof provider === 'string' && SUPPORTED_PROVIDERS.has(provider);
+
+const WRAPPED_ADAPTERS_KEY = Symbol.for('inixiative.prisma-raw-where.wrappedAdapters@2');
+
+const wrappedAdapters = (): WeakMap<object, RawWhereProvider> => {
+  const root = globalThis as Record<symbol, WeakMap<object, RawWhereProvider> | undefined>;
+  root[WRAPPED_ADAPTERS_KEY] ??= new WeakMap<object, RawWhereProvider>();
   return root[WRAPPED_ADAPTERS_KEY];
+};
+
+const bindProperty = <Target extends object>(target: Target, prop: PropertyKey): unknown => {
+  const value = Reflect.get(target, prop, target);
+  return typeof value === 'function' ? value.bind(target) : value;
 };
 
 /**
  * Whether `client` (a base `PrismaClient`, an `$extends(...)` client, or an interactive
  * `$transaction` client) is backed by a `createRawWhereAdapter(...)` driver adapter.
- * Checking per-client prevents a second, unwrapped `PrismaClient` in the same process from
- * executing a rawWhere sentinel as a literal string (which fails open under `NOT`/`every`).
+ * Pass `provider` (e.g. `'postgres'`) to additionally assert that the client's adapter
+ * matches the provider a compiled rawWhere fragment targets.
  */
-export const isRawWhereClient = (client: unknown): boolean => {
+export const isRawWhereClient = (client: unknown, provider?: RawWhereProvider): boolean => {
   if (typeof client !== 'object' || client === null) return false;
   const candidate = client as {
     _engineConfig?: { adapter?: unknown };
@@ -29,72 +45,67 @@ export const isRawWhereClient = (client: unknown): boolean => {
   };
   const adapter =
     candidate._engineConfig?.adapter ?? candidate._originalClient?._engineConfig?.adapter;
-  return typeof adapter === 'object' && adapter !== null && wrappedAdapters().has(adapter);
+  if (typeof adapter !== 'object' || adapter === null) return false;
+  const actual = wrappedAdapters().get(adapter);
+  if (actual === undefined) return false;
+  return provider === undefined || actual === provider;
 };
 
-const wrapTransaction = (transaction: Transaction): Transaction =>
-  new Proxy(transaction, {
+const wrapQueryable = <Target extends SqlQueryable>(
+  queryable: Target,
+  provider: RawWhereProvider,
+): Target =>
+  new Proxy(queryable, {
     get(target, prop) {
       if (prop === 'queryRaw') {
-        return async (query: SqlQuery) => target.queryRaw(spliceQuery(query));
+        return async (query: SqlQuery) => target.queryRaw(spliceQuery(query, provider));
       }
       if (prop === 'executeRaw') {
-        return async (query: SqlQuery) => target.executeRaw(spliceQuery(query));
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-const wrapAdapter = (adapter: SqlDriverAdapter): SqlDriverAdapter =>
-  new Proxy(adapter, {
-    get(target, prop) {
-      if (prop === 'queryRaw') {
-        return async (query: SqlQuery) => target.queryRaw(spliceQuery(query));
-      }
-      if (prop === 'executeRaw') {
-        return async (query: SqlQuery) => target.executeRaw(spliceQuery(query));
+        return async (query: SqlQuery) => target.executeRaw(spliceQuery(query, provider));
       }
       if (prop === 'startTransaction') {
-        return async (...args: Parameters<SqlDriverAdapter['startTransaction']>) =>
-          wrapTransaction(await target.startTransaction(...args));
+        const startTransaction = Reflect.get(target, prop, target);
+        if (typeof startTransaction === 'function') {
+          return async (...args: Parameters<SqlDriverAdapter['startTransaction']>) =>
+            wrapQueryable((await startTransaction.apply(target, args)) as Transaction, provider);
+        }
       }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      return bindProperty(target, prop);
     },
   });
 
 /**
- * Wrap a PostgreSQL Prisma 7 `SqlDriverAdapterFactory` (such as `new PrismaPg(...)`)
+ * Wrap a PostgreSQL, MySQL, or SQLite Prisma 7 `SqlDriverAdapterFactory`
+ * (such as `PrismaPg`, `PrismaMariaDb`, `PrismaLibSql`, or `PrismaBetterSqlite3`)
  * so every `queryRaw`, `executeRaw`, `connectToShadowDb`, and interactive
  * `Transaction` splices registered `rawWhere()` predicates and refuses unspliced sentinels.
  */
 export const createRawWhereAdapter = <Factory extends SqlDriverAdapterFactory>(
   factory: Factory,
 ): Factory => {
-  if (factory.provider !== 'postgres') {
+  if (!isSupportedProvider(factory.provider)) {
     throw new RawWhereError(
       'invalid_options',
-      `createRawWhereAdapter supports PostgreSQL adapters only (received provider '${String(factory.provider)}')`,
+      `createRawWhereAdapter supports postgres, mysql, and sqlite adapters (received provider '${String(factory.provider)}')`,
     );
   }
+  const provider = factory.provider;
 
   const wrapped = new Proxy(factory, {
     get(target, prop) {
       if (prop === 'connect') {
-        return async () => wrapAdapter(await target.connect());
+        return async () => wrapQueryable(await target.connect(), provider);
       }
       if (prop === 'connectToShadowDb') {
-        const fn = Reflect.get(target, prop, target);
-        if (typeof fn === 'function') {
-          return async () => wrapAdapter(await fn.call(target));
+        const connectToShadowDb = Reflect.get(target, prop, target);
+        if (typeof connectToShadowDb === 'function') {
+          return async () => wrapQueryable(await connectToShadowDb.call(target), provider);
         }
       }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      return bindProperty(target, prop);
     },
   });
 
-  wrappedAdapters().add(wrapped);
+  wrappedAdapters().set(wrapped, provider);
   return wrapped;
 };

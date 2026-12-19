@@ -1,0 +1,51 @@
+generator client {
+  provider = "prisma-client"
+  output   = "./generated"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Organization {
+  id        String    @id
+  name      String
+  tier      Int       @default(1)
+  deletedAt DateTime?
+  events    Event[]   @relation("OrgEvents")
+  sponsored Event[]   @relation("SponsoredEvents")
+}
+
+model Event {
+  id             String        @id
+  organizationId String
+  organization   Organization  @relation("OrgEvents", fields: [organizationId], references: [id])
+  sponsorId      String?
+  sponsor        Organization? @relation("SponsoredEvents", fields: [sponsorId], references: [id])
+  title          String
+  startsAt       DateTime
+  endsAt         DateTime?
+  budget         Float?
+  spent          Float?
+  views          BigInt?
+  active         Boolean       @default(true)
+  payload        Bytes?
+  deletedAt      DateTime?
+  tasks          Task[]
+}
+
+model Task {
+  id       String    @id
+  eventId  String
+  event    Event     @relation(fields: [eventId], references: [id])
+  title    String
+  priority Int
+  done     Boolean   @default(false)
+  dueAt    DateTime?
+}
+
+model FlagRecord {
+  id   String @id
+  flag Int?
+  true Int?
+}

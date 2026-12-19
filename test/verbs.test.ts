@@ -38,7 +38,12 @@ describe('verbs', () => {
   });
 
   test('every internal verb module in docs/VERBS.md exists', () => {
-    for (const modulePath of ['src/normalize.ts', 'src/splice.ts', 'src/registry.ts']) {
+    for (const modulePath of [
+      'src/normalize.ts',
+      'src/sqlScan.ts',
+      'src/splice.ts',
+      'src/registry.ts',
+    ]) {
       expect(doc).toContain(`\`${modulePath}\``);
     }
   });

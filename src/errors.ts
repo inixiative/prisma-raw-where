@@ -1,10 +1,10 @@
 export type RawWhereErrorCode =
   | 'empty_fragment'
   | 'invalid_fragment'
-  | 'invalid_value'
   | 'invalid_options'
-  | 'unspliced_sentinel'
-  | 'pattern_mismatch';
+  | 'invalid_value'
+  | 'pattern_mismatch'
+  | 'unspliced_sentinel';
 
 export class RawWhereError extends Error {
   readonly code: RawWhereErrorCode;
@@ -15,3 +15,6 @@ export class RawWhereError extends Error {
     this.code = code;
   }
 }
+
+export const rawWhereLabelPrefix = (name: string | undefined): string =>
+  name ? `rawWhere('${name}'): ` : 'rawWhere: ';

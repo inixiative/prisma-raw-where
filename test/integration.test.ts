@@ -655,7 +655,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         anchorColumn: 'wrong_column',
       });
       await expect(exec(harness.prisma.event.findMany({ where: wrongCol }))).rejects.toThrow(
-        /expected exactly 1 predicate/i,
+        /expected predicate matching/i,
       );
 
       await expect(
@@ -663,7 +663,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
           await tx.event.update({ where: { id: 'ev-1' }, data: { title: 'Should Rollback' } });
           await tx.event.findMany({ where: wrongCol });
         }),
-      ).rejects.toThrow(/expected exactly 1 predicate/i);
+      ).rejects.toThrow(/expected predicate matching/i);
 
       const ev1 = await harness.prisma.event.findUnique({
         where: { id: 'ev-1' },
@@ -744,11 +744,14 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         `);
 
         const planFor = async (leaf: { readonly id: { readonly equals: string } }) => {
-          const spliced = spliceQuery({
-            sql: 'SELECT "public"."Event"."id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
-            args: [leaf.id.equals],
-            argTypes: [{ arity: 'scalar', scalarType: 'string' }],
-          });
+          const spliced = spliceQuery(
+            {
+              sql: 'SELECT "public"."Event"."id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+              args: [leaf.id.equals],
+              argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+            },
+            'postgres',
+          );
           const res = await benchDb.query<{ 'QUERY PLAN': string }>(
             `EXPLAIN (COSTS OFF) ${spliced.sql}`,
             spliced.args,
