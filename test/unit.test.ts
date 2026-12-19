@@ -15,6 +15,7 @@ import {
   RawWhereError,
   type RawWhereErrorCode,
   rawWhere,
+  rawWhereFingerprint,
   self,
 } from '../src/index';
 import { rawWhereSpecForSentinel, SENTINEL_PREFIX } from '../src/registry';
@@ -222,6 +223,56 @@ describe('rawWhere validation and normalization', () => {
     expect(serialized).toContain(SENTINEL_PREFIX);
     expect(serialized).not.toContain('super-secret-value');
     expect(serialized).not.toContain('secret');
+  });
+
+  test('rawWhereFingerprint is deterministic across random sentinels and sensitive to SQL, param types, bytes, identifiers, and anchors', () => {
+    const a1 = rawWhere(
+      Prisma.sql`${self}.${identifier('name')} = ${'Alice'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
+      { name: 'first-label' },
+    );
+    const a2 = rawWhere(
+      Prisma.sql`${self}.${identifier('name')} = ${'Alice'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
+      { name: 'second-label' },
+    );
+    expect(a1.id.equals).not.toBe(a2.id.equals);
+
+    const fp1 = rawWhereFingerprint(a1);
+    const fp2 = rawWhereFingerprint(a2);
+    expect(fp1).toMatch(/^[0-9a-f]{64}$/);
+    expect(fp1).toBe(fp2);
+    expect(rawWhereFingerprint(a1.id)).toBe(fp1);
+
+    const diffVal = rawWhere(
+      Prisma.sql`${self}.${identifier('name')} = ${'Bob'} AND ${self}."bin" = ${new Uint8Array([1, 2])}`,
+    );
+    const numOne = rawWhere(Prisma.sql`${self}."x" = ${1}`);
+    const strOne = rawWhere(Prisma.sql`${self}."x" = ${'1'}`);
+    const dateVal = rawWhere(Prisma.sql`${self}."d" = ${new Date('2026-01-01T00:00:00.000Z')}`);
+    const isoStrVal = rawWhere(Prisma.sql`${self}."d" = ${'2026-01-01T00:00:00.000Z'}`);
+    const altAnchorField = rawWhere(Prisma.sql`${self}."x" = ${1}`, { anchorField: 'code' });
+    const altAnchorCol = rawWhere(Prisma.sql`${self}."x" = ${1}`, { anchorColumn: 'record_id' });
+
+    expect(rawWhereFingerprint(diffVal)).not.toBe(fp1);
+    expect(rawWhereFingerprint(numOne)).not.toBe(rawWhereFingerprint(strOne));
+    expect(rawWhereFingerprint(dateVal)).not.toBe(rawWhereFingerprint(isoStrVal));
+    expect(rawWhereFingerprint(altAnchorField)).not.toBe(rawWhereFingerprint(numOne));
+    expect(rawWhereFingerprint(altAnchorCol)).not.toBe(rawWhereFingerprint(numOne));
+
+    expect(rawWhereFingerprint(null)).toBeUndefined();
+    expect(rawWhereFingerprint({ id: { equals: `${SENTINEL_PREFIX}forged` } })).toBeUndefined();
+    expect(rawWhereFingerprint({ other: a1.id })).toBeUndefined();
+
+    const hashWhere = (where: unknown): string =>
+      JSON.stringify(where, (_key, val) => {
+        const fp = rawWhereFingerprint(val);
+        return fp ? { __rawWhereFingerprint: fp } : val;
+      });
+    expect(hashWhere({ organizationId: 'org-1', AND: [a1] })).toBe(
+      hashWhere({ organizationId: 'org-1', AND: [a2] }),
+    );
+    expect(hashWhere({ organizationId: 'org-1', AND: [a1] })).not.toBe(
+      hashWhere({ organizationId: 'org-1', AND: [diffVal] }),
+    );
   });
 });
 

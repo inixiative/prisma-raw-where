@@ -14,6 +14,7 @@ function (public or internal) starts with `get`.
 | declare a predicate | `defineRawWherePredicate` | Declares a named, reusable `rawWhere` builder function with typed parameters. |
 | quote an identifier | `identifier` | Creates a deferred SQL identifier token quoted for the executing adapter's provider at splice time (`"name"` on Postgres/SQLite, `` `name` `` on MySQL). |
 | test a leaf | `isRawWhereLeaf` | Whether a value is a registered `rawWhere` leaf (matching its `anchorField`) or its inner filter object. |
+| fingerprint a leaf | `rawWhereFingerprint` | Returns a deterministic SHA-256 semantic digest of a registered `rawWhere` leaf (ignoring its random wire sentinel and diagnostic `name`) for cursor and cache hashing, or `undefined` for non-leaves. |
 
 Values / classes: `self` (table-qualifier marker symbol for `Prisma.sql`), `RawWhereError`.
 

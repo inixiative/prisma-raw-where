@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { RawWhereError } from './errors';
-import type { RawWhereIdentifier, RawWhereSpec } from './types';
+import type { NormalizedParam, RawWhereIdentifier, RawWhereSpec } from './types';
 
 /**
  * Unique marker interpolated into `Prisma.sql` wherever the current model's SQL
@@ -112,23 +112,69 @@ export const registerRawWhereLeaf = (spec: RawWhereSpec, anchorObject: object): 
 export const rawWhereSpecForSentinel = (sentinel: string): RawWhereSpec | undefined =>
   registryState().specs.get(sentinel);
 
-/** Whether `value` is a registered `rawWhere` leaf (matching its anchorField) or its inner `{ equals }` filter. */
-export const isRawWhereLeaf = (value: unknown): boolean => {
-  if (typeof value !== 'object' || value === null) return false;
+const specForLeafValue = (value: unknown): RawWhereSpec | undefined => {
+  if (typeof value !== 'object' || value === null) return undefined;
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
-  if (keys.length !== 1) return false;
+  if (keys.length !== 1) return undefined;
   const key = keys[0];
-  if (!key) return false;
+  if (!key) return undefined;
 
   if (key === 'equals' && typeof record.equals === 'string') {
-    return registryState().specs.has(record.equals);
+    return registryState().specs.get(record.equals);
   }
 
   const inner = record[key];
-  if (typeof inner !== 'object' || inner === null) return false;
+  if (typeof inner !== 'object' || inner === null) return undefined;
   const innerRecord = inner as Record<string, unknown>;
-  if (Object.keys(innerRecord).length !== 1 || typeof innerRecord.equals !== 'string') return false;
+  if (Object.keys(innerRecord).length !== 1 || typeof innerRecord.equals !== 'string') {
+    return undefined;
+  }
   const spec = registryState().specs.get(innerRecord.equals);
-  return spec !== undefined && spec.anchorField === key;
+  return spec !== undefined && spec.anchorField === key ? spec : undefined;
+};
+
+/** Whether `value` is a registered `rawWhere` leaf (matching its anchorField) or its inner `{ equals }` filter. */
+export const isRawWhereLeaf = (value: unknown): boolean => specForLeafValue(value) !== undefined;
+
+const FINGERPRINT_CACHE = new WeakMap<RawWhereSpec, string>();
+
+const canonicalValue = (value: unknown): unknown => {
+  if (value instanceof Uint8Array) {
+    return {
+      bytes: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64'),
+    };
+  }
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  return value;
+};
+
+const canonicalParam = (param: NormalizedParam): unknown => {
+  if (param.kind === 'self') return ['self'];
+  if (param.kind === 'identifier') return ['identifier', param.name];
+  return ['value', param.argType.arity, param.argType.scalarType, canonicalValue(param.value)];
+};
+
+/**
+ * Deterministic SHA-256 semantic fingerprint of a registered `rawWhere` leaf (or its inner
+ * `{ equals }` filter), hashing its SQL strings, typed parameter values, and anchor options while
+ * ignoring its random wire sentinel and diagnostic `name`. Returns `undefined` for non-leaves.
+ * Use in cursor/cache hashing replacers so identical queries produce identical hashes without
+ * sacrificing unforgeable random wire sentinels.
+ */
+export const rawWhereFingerprint = (value: unknown): string | undefined => {
+  const spec = specForLeafValue(value);
+  if (!spec) return undefined;
+  const cached = FINGERPRINT_CACHE.get(spec);
+  if (cached !== undefined) return cached;
+  const payload = JSON.stringify([
+    1,
+    spec.anchorField,
+    spec.anchorColumn,
+    spec.strings,
+    spec.params.map(canonicalParam),
+  ]);
+  const digest = createHash('sha256').update(payload).digest('hex');
+  FINGERPRINT_CACHE.set(spec, digest);
+  return digest;
 };
