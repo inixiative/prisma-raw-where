@@ -15,8 +15,9 @@ import {
   rawWhere,
   self,
 } from '../src/index';
+import { isNegatedInWhere } from '../src/negation';
 import { rawWhereSpecForSentinel, SENTINEL_PREFIX } from '../src/registry';
-import { isNegatedInWhere, spliceQuery } from '../src/splice';
+import { spliceQuery } from '../src/splice';
 import { Prisma } from './fixtures/generated/client';
 
 const expectRawWhereError = (fn: () => unknown, code: RawWhereErrorCode): void => {
