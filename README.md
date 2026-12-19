@@ -58,7 +58,7 @@ const longerThanDays = defineRawWherePredicate(
 
 - **Prisma version & provider:** Targets Prisma 7 (`@prisma/client` `>=7.0.0 <8.0.0`) with PostgreSQL driver adapters (`@prisma/adapter-pg`). Non-Postgres adapters are rejected immediately.
 - **Always wrap your adapter:** Because Prisma 7 clones `args` before `$extends` hooks run, splicing happens solely at `SqlDriverAdapter`. Never pass a `rawWhere()` leaf to a separate `PrismaClient` constructed without `createRawWhereAdapter()`, and do not persist serialized leaves across processes (leaves are reclaimed via `FinalizationRegistry` once dropped, after an in-flight retention window).
-- **Two-valued logic:** Every spliced predicate is wrapped as `((<sql>) IS TRUE)` so SQL `NULL` behaves deterministically under `NOT`, `every`, `none`, and `isNot`.
+- **Two-valued logic & full index scans:** In positive `WHERE` positions, spliced predicates omit `IS TRUE` so Postgres keeps full B-tree, GIN (`@>`, `&&`), `EXISTS` semi-join, and `UNION IN` index plans (verified via `EXPLAIN`). When a predicate sits under a boolean `NOT` (`NOT`, `every`, `isNot`), it is automatically wrapped as `((<sql>) IS TRUE)` so SQL `NULL` behaves deterministically.
 - **Non-`id` or `@map`ped anchor columns:** Pass `{ anchorField: 'code', anchorColumn: 'item_code' }` when the model uses a non-`id` non-null `String` column.
 - **Postgres arrays vs. JSON:** JS arrays bind as Postgres array literals (`= ANY(${ids})`, `&& ${tags}`). Plain objects serialize as JSON (`${{ tier: 'gold' }}::jsonb`); for JSONB arrays, pass `${JSON.stringify(arr)}::jsonb`.
 - **Untyped `NULL`s:** Expressions like `${null} IS NULL` need an explicit cast (`${null}::text IS NULL`) so Postgres can infer the parameter type.

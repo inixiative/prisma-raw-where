@@ -22,5 +22,5 @@ Types: `SqlLike`, `RawWhereOptions`, `RawWhereLeaf`, `RawWherePredicate`, `RawWh
 | Verb | Only in | Note |
 | --- | --- | --- |
 | normalize & freeze SQL fragments | `src/normalize.ts` | `normalizeFragment` and `validateAnchorOptions` validate and freeze every `SqlLike` at definition time |
-| splice sentinel predicates into SQL | `src/splice.ts` | `spliceQuery` owns `anchorPredicatePatternFor`, `IS TRUE` wrapping, sentinel scrubbing, and the unspliced-sentinel guard |
+| splice sentinel predicates into SQL | `src/splice.ts` | `spliceQuery` owns `anchorPredicatePatternFor`, `isNegatedInWhere` (conditional `IS TRUE` wrapping), sentinel scrubbing, and the unspliced-sentinel guard |
 | track leaf registry | `src/registry.ts` | `globalThis`-backed `Map` + `FinalizationRegistry` + strong pin ring and timed in-flight retention |

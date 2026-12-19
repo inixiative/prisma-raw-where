@@ -10,9 +10,11 @@ directly into Prisma `where` clauses.
   registered or does not match exactly one `<qualifier>."<anchorColumn>" = $k` predicate must throw
   `RawWhereError` before hitting Postgres. An unspliced sentinel under `NOT` / `every` / `none`
   would fail open.
-- **Two-valued logic and placeholder stability.** Replace matched predicates with
-  `($k::text IS NOT NULL AND ((\n<rendered>\n) IS TRUE))` and reset `argTypes[k-1]` to `string`.
-  Never drop `$k` or regex-renumber existing SQL placeholders.
+- **Two-valued logic, index preservation, and placeholder stability.** Replace positive predicates
+  with `($k::text IS NOT NULL AND (\n<rendered>\n))` so Postgres constant-folds `$k::text IS NOT NULL`
+  and keeps full B-tree / GIN / semi-join index scans; apply `IS TRUE` (`((\n<rendered>\n) IS TRUE)`)
+  when `isNegatedInWhere` detects a boolean `NOT` in the same `WHERE` (`NOT`, `every`, `isNot`).
+  Reset `argTypes[k-1]` to `string` and scrub `args[k-1] = ''`. Never drop `$k` or regex-renumber.
 - **Normalize and freeze at `rawWhere()`.** Snapshot `strings` and `values` on creation; convert
   `Date` to ISO-8601 UTC (`toISOString()`), `Decimal` and `BigInt` to strings; reject `undefined`,
   functions, invalid dates, and non-`self` symbols.

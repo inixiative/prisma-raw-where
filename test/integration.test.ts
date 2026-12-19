@@ -96,7 +96,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
   });
 
   describe('every Prisma query position, boolean combinator, and 3VL semantics', () => {
-    test('NOT enforces two-valued logic on NULL rows via IS TRUE', async () => {
+    test('NOT enforces two-valued logic on NULL rows via IS TRUE (bare, AND, OR)', async () => {
       // startsAt < endsAt is TRUE for ev-1, ev-2, ev-4, ev-5, and SQL NULL for ev-3 (endsAt IS NULL).
       // Under NOT, ev-3 MUST match because ((NULL) IS TRUE) is FALSE -> NOT FALSE is TRUE.
       const hasDuration = rawWhere(Prisma.sql`${self}."endsAt" > ${self}."startsAt"`);
@@ -105,6 +105,27 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { id: true },
       });
       expect(ids(rows)).toEqual(['ev-3']);
+
+      // NOT { AND: [active, hasDuration] }: ev-3 is draft+NULL -> matches; ev-4 is archived -> matches
+      const notActiveWithDuration = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          NOT: { AND: [{ status: 'active' }, hasDuration] },
+        },
+        select: { id: true },
+      });
+      expect(ids(notActiveWithDuration)).toEqual(['ev-3', 'ev-4']);
+
+      // NOT { OR: [status = 'archived', hasDuration] }: only ev-3 (draft + NULL endsAt) matches!
+      // Without IS TRUE, (FALSE OR NULL) is NULL -> NOT NULL is NULL -> ev-3 would be DROPPED!
+      const notArchivedOrHasDuration = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          NOT: { OR: [{ status: 'archived' }, hasDuration] },
+        },
+        select: { id: true },
+      });
+      expect(ids(notArchivedOrHasDuration)).toEqual(['ev-3']);
     });
 
     test('OR mixes rawWhere with standard Prisma filters', async () => {
@@ -152,6 +173,13 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { id: true },
       });
       expect(ids(everyRows)).toEqual(['ev-1', 'ev-3', 'ev-4']);
+
+      // Compound `every: { OR: [...] }` with NULL child row must also keep 2VL via `IS TRUE`.
+      const everyOrRows = await harness.prisma.event.findMany({
+        where: { deletedAt: null, tasks: { every: { OR: [dueAfterOct1, { priority: 999 }] } } },
+        select: { id: true },
+      });
+      expect(ids(everyOrRows)).toEqual(['ev-1', 'ev-3', 'ev-4']);
 
       // none: ev-3 has 0 tasks; test 3VL NULL on none as well:
       // For `dueAt < 2026-10-01`, all non-null dueAts are > Oct 1 (FALSE) and t-5 is NULL (IS TRUE -> FALSE),
@@ -203,6 +231,16 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { id: true },
       });
       expect(ids(notHighSponsor)).toEqual(['ev-2', 'ev-3', 'ev-4']);
+
+      // isNot with a predicate that evaluates to SQL NULL must still include rows (2VL via `IS TRUE`)
+      const notNullEvalSponsor = await harness.prisma.event.findMany({
+        where: {
+          deletedAt: null,
+          sponsor: { isNot: rawWhere(Prisma.sql`${self}."tier" > NULL::int`) },
+        },
+        select: { id: true },
+      });
+      expect(ids(notNullEvalSponsor)).toEqual(['ev-1', 'ev-2', 'ev-3', 'ev-4']);
     });
 
     test('findUnique with AND, findFirst, filtered _count, and guarded delete', async () => {
@@ -631,6 +669,95 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { title: true },
       });
       expect(ev1?.title).toBe('Launch');
+    });
+  });
+
+  describe('Postgres query planner index preservation (EXPLAIN)', () => {
+    test('positive rawWhere predicates preserve B-tree, GIN JSONB, GIN array, EXISTS, and UNION IN index scans', async () => {
+      const { PGlite } = await import('@electric-sql/pglite');
+      const { spliceQuery } = await import('../src/splice');
+
+      const benchDb = new PGlite();
+      try {
+        await benchDb.exec(`
+          CREATE TABLE "Event" (
+            id TEXT PRIMARY KEY,
+            "organizationId" TEXT NOT NULL,
+            budget NUMERIC(12,2),
+            tags TEXT[] NOT NULL,
+            meta JSONB NOT NULL
+          );
+          CREATE TABLE "Task" (
+            id TEXT PRIMARY KEY,
+            "eventId" TEXT NOT NULL,
+            priority INT NOT NULL
+          );
+          INSERT INTO "Event" (id, "organizationId", budget, tags, meta)
+          SELECT
+            'ev-' || g,
+            'org-' || (g % 500),
+            (g % 10000)::numeric(12,2),
+            CASE WHEN g % 500 = 0 THEN ARRAY['vip','launch'] ELSE ARRAY['normal'] END,
+            CASE WHEN g % 500 = 0 THEN '{"tier":"gold"}'::jsonb ELSE '{"tier":"free"}'::jsonb END
+          FROM generate_series(1, 10000) AS g;
+          INSERT INTO "Task" (id, "eventId", priority)
+          SELECT 't-' || g, 'ev-' || g, CASE WHEN g % 1000 = 0 THEN 99 ELSE 1 END
+          FROM generate_series(1, 10000) AS g;
+          CREATE INDEX idx_ev_org ON "Event" ("organizationId");
+          CREATE INDEX idx_ev_budget ON "Event" (budget);
+          CREATE INDEX idx_ev_tags ON "Event" USING GIN (tags);
+          CREATE INDEX idx_ev_meta ON "Event" USING GIN (meta);
+          CREATE INDEX idx_task_prio ON "Task" (priority);
+          ANALYZE "Event";
+          ANALYZE "Task";
+        `);
+
+        const planFor = async (leaf: { readonly id: { readonly equals: string } }) => {
+          const spliced = spliceQuery({
+            sql: 'SELECT "public"."Event"."id" FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+            args: [leaf.id.equals],
+            argTypes: [{ arity: 'scalar', scalarType: 'string' }],
+          });
+          const res = await benchDb.query<{ 'QUERY PLAN': string }>(
+            `EXPLAIN (COSTS OFF) ${spliced.sql}`,
+            spliced.args,
+          );
+          return res.rows.map((r) => r['QUERY PLAN']).join('\n');
+        };
+
+        const btreePlan = await planFor(
+          rawWhere(Prisma.sql`${self}."budget" = ${new Prisma.Decimal('42.00')}`),
+        );
+        expect(btreePlan).toContain('Index Scan');
+        expect(btreePlan).not.toContain('Seq Scan on "Event"');
+
+        const ginJsonPlan = await planFor(
+          rawWhere(Prisma.sql`${self}."meta" @> ${{ tier: 'gold' }}::jsonb`),
+        );
+        expect(ginJsonPlan).toContain('Bitmap Index Scan on idx_ev_meta');
+
+        const ginArrayPlan = await planFor(rawWhere(Prisma.sql`${self}."tags" && ${['vip']}`));
+        expect(ginArrayPlan).toContain('Bitmap Index Scan on idx_ev_tags');
+
+        const existsPlan = await planFor(
+          rawWhere(
+            Prisma.sql`EXISTS (SELECT 1 FROM "Task" t WHERE t."eventId" = ${self}."id" AND t.priority = ${99})`,
+          ),
+        );
+        expect(existsPlan).toContain('Index Scan using idx_task_prio');
+        expect(existsPlan).not.toContain('Seq Scan on "Event"');
+
+        const unionPlan = await planFor(
+          rawWhere(
+            Prisma.sql`${self}."id" IN (SELECT id FROM "Event" WHERE "organizationId" = ${'org-7'} UNION SELECT "eventId" FROM "Task" WHERE priority = ${99})`,
+          ),
+        );
+        expect(unionPlan).toContain('idx_ev_org');
+        expect(unionPlan).toContain('idx_task_prio');
+        expect(unionPlan).not.toContain('Seq Scan on "Event"');
+      } finally {
+        await benchDb.close();
+      }
     });
   });
 });

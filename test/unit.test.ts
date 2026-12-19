@@ -16,7 +16,7 @@ import {
   self,
 } from '../src/index';
 import { rawWhereSpecForSentinel, SENTINEL_PREFIX } from '../src/registry';
-import { spliceQuery } from '../src/splice';
+import { isNegatedInWhere, spliceQuery } from '../src/splice';
 import { Prisma } from './fixtures/generated/client';
 
 const expectRawWhereError = (fn: () => unknown, code: RawWhereErrorCode): void => {
@@ -376,6 +376,76 @@ describe('spliceQuery mechanics and edge cases', () => {
         }),
       'pattern_mismatch',
     );
+  });
+
+  test('isNegatedInWhere and conditional IS TRUE preserve indexes in positive WHERE and 2VL under boolean NOT', () => {
+    const leaf = rawWhere(Prisma.sql`${self}."score" > ${10}`);
+    const sentinel = leaf.id.equals;
+    const argTypes = [{ arity: 'scalar' as const, scalarType: 'string' as const }];
+
+    const positiveShapes = [
+      'SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" = 1 AND "public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" = 1 OR "public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" IS NOT NULL AND "public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."a" NOT IN (1, 2) AND "public"."Event"."id" = $1)',
+      `SELECT * FROM "public"."Event" WHERE ("public"."Event"."note" = 'NOT' AND "public"."Event"."id" = $1)`,
+      'SELECT * FROM "public"."Event" WHERE ("public"."Event"."not" = true AND "public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE /* NOT */ ("public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE -- NOT\n"public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1)) AND "public"."Event"."id" = $1',
+      // `none` emits NOT EXISTS(SELECT ... WHERE <predicate>): subquery boundary keeps inner WHERE positive
+      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE NOT (EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1))',
+      // CTE with NOT does not leak into outer WHERE
+      'WITH "c" AS (SELECT 1 FROM "public"."Event" WHERE NOT "a" = 1) SELECT * FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+      // Escape string E'...', dollar quotes, nested block comments, parenthesized UNION
+      `SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."note" = E'it\\'s ok')) AND "public"."Event"."id" = $1`,
+      'SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $$NOT ($$ AND "public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE /* outer /* inner */ NOT */ "public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE NOT ((SELECT false FROM "public"."Task" WHERE "a" = 1) UNION SELECT true FROM "public"."Task" AS "t1" WHERE "t1"."id" = $1)',
+      'SELECT 1 FROM "public"."Event" WHERE NOT "a" = 1 UNION SELECT 1 FROM "public"."Event" WHERE "public"."Event"."id" = $1',
+    ];
+
+    for (const sql of positiveShapes) {
+      const idx = sql.lastIndexOf('"."id" = $1');
+      expect(isNegatedInWhere(sql, idx)).toBe(false);
+      const out = spliceQuery({ sql, args: [sentinel], argTypes });
+      expect(out.sql).not.toContain('IS TRUE');
+      expect(out.sql).toContain('($1::text IS NOT NULL AND (\n');
+    }
+
+    const negatedShapes = [
+      'SELECT * FROM "public"."Event" WHERE (NOT "public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE NOT "public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."id" = $1))',
+      'SELECT * FROM "public"."Event" WHERE NOT("public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1 AND "public"."Event"."id" = $1))',
+      'SELECT * FROM "public"."Event" WHERE (NOT ("public"."Event"."a" = 1 OR "public"."Event"."id" = $1))',
+      // `every`: NOT EXISTS(SELECT ... WHERE (NOT <predicate>) AND ...)
+      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1 FROM "public"."Task" AS "t1" WHERE (NOT ("t1"."id" = $1)) AND "t1"."eventId" = "public"."Event"."id")',
+      // `isNot`: ((NOT <predicate>) OR (<fk> IS NULL))
+      'SELECT * FROM "public"."Event" WHERE ((NOT ("public"."Event"."id" = $1)) OR "public"."Event"."sponsorId" IS NULL)',
+      // Double/triple NOT
+      'SELECT * FROM "public"."Event" WHERE (NOT (NOT ("public"."Event"."id" = $1)))',
+      // Escape string E'...', dollar quotes, nested block comments, CASE, TRUE/EXISTS comparisons, BETWEEN
+      `SELECT * FROM "public"."Event" WHERE ("public"."Event"."note" = E'it\\'s ok' AND NOT "public"."Event"."id" = $1)`,
+      `SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $$it's$$ AND NOT "public"."Event"."id" = $1`,
+      `SELECT * FROM "public"."Event" WHERE "public"."Event"."note" = $tag$it's$tag$ AND NOT "public"."Event"."id" = $1`,
+      'SELECT * FROM "public"."Event" WHERE NOT /* outer /* inner */ exists */ "public"."Event"."id" = $1',
+      'SELECT * FROM "public"."Event" WHERE NOT CASE WHEN "a" = 1 THEN "public"."Event"."id" = $1 ELSE false END',
+      'SELECT * FROM "public"."Event" WHERE NOT TRUE = ("public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE NOT EXISTS (SELECT 1) = ("public"."Event"."id" = $1)',
+      'SELECT * FROM "public"."Event" WHERE NOT "x" BETWEEN ("a" = 1) AND ("public"."Event"."id" = $1)',
+    ];
+
+    for (const sql of negatedShapes) {
+      const idx = sql.lastIndexOf('"."id" = $1');
+      expect(isNegatedInWhere(sql, idx)).toBe(true);
+      const out = spliceQuery({ sql, args: [sentinel], argTypes });
+      expect(out.sql).toContain('IS TRUE');
+      expect(out.sql).toContain('($1::text IS NOT NULL AND ((\n');
+    }
   });
 });
 
