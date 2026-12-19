@@ -9,6 +9,7 @@ import type {
 import {
   createRawWhereAdapter,
   defineRawWherePredicate,
+  hasRawWhereAdapter,
   isRawWhereLeaf,
   RawWhereError,
   type RawWhereErrorCode,
@@ -452,6 +453,7 @@ describe('spliceQuery mechanics and edge cases', () => {
 
 describe('createRawWhereAdapter proxy contract', () => {
   test('rejects non-postgres adapter factories immediately', () => {
+    expect(hasRawWhereAdapter()).toBe(false);
     const sqliteFactory = {
       provider: 'sqlite',
       adapterName: 'fake-sqlite',
@@ -459,6 +461,7 @@ describe('createRawWhereAdapter proxy contract', () => {
     } as unknown as SqlDriverAdapterFactory;
 
     expectRawWhereError(() => createRawWhereAdapter(sqliteFactory), 'invalid_options');
+    expect(hasRawWhereAdapter()).toBe(false);
   });
 
   test('wraps queryRaw, executeRaw, startTransaction, connectToShadowDb, preserves #private fields, rejects asynchronously, and is double-wrap idempotent', async () => {
@@ -523,6 +526,7 @@ describe('createRawWhereAdapter proxy contract', () => {
 
     // Double-wrap to confirm idempotence
     const wrapped = createRawWhereAdapter(createRawWhereAdapter(new FakeFactory()));
+    expect(hasRawWhereAdapter()).toBe(true);
     expect(wrapped.label).toBe('factory-private');
 
     const adapter = await wrapped.connect();

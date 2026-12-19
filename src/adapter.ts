@@ -7,6 +7,12 @@ import type {
 import { RawWhereError } from './errors';
 import { spliceQuery } from './splice';
 
+const ADAPTER_REGISTERED = Symbol.for('inixiative.prisma-raw-where.adapterRegistered');
+
+/** Whether `createRawWhereAdapter` has wrapped a Prisma adapter in this process. */
+export const hasRawWhereAdapter = (): boolean =>
+  Boolean((globalThis as Record<symbol, unknown>)[ADAPTER_REGISTERED]);
+
 const wrapTransaction = (transaction: Transaction): Transaction =>
   new Proxy(transaction, {
     get(target, prop) {
@@ -53,6 +59,8 @@ export const createRawWhereAdapter = <Factory extends SqlDriverAdapterFactory>(
       `createRawWhereAdapter supports PostgreSQL adapters only (received provider '${String(factory.provider)}')`,
     );
   }
+
+  (globalThis as Record<symbol, unknown>)[ADAPTER_REGISTERED] = true;
 
   return new Proxy(factory, {
     get(target, prop) {
