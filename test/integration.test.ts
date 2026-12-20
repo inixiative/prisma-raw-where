@@ -645,7 +645,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
       expect(ids(rows)).toEqual(['ev-2']);
     });
 
-    test('forged UUID capability throws unspliced_capability while ordinary __prw_cap_ text passes through', async () => {
+    test('a value in the reserved capability format throws invalid_value while ordinary __prw_cap_ text passes through', async () => {
       const forged = `${CAPABILITY_PREFIX}11111111-2222-4333-8444-555555555555`;
 
       for (const run of [
@@ -654,7 +654,7 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         () => harness.prisma.event.findMany({ where: { title: forged } }),
         () => harness.prisma.event.findMany({ where: { id: { in: [forged] } } }),
       ]) {
-        await expect(exec(run())).rejects.toThrow(/unspliced|reserved rawWhere|capability/i);
+        await expect(exec(run())).rejects.toMatchObject({ code: 'invalid_value' });
       }
 
       // Ordinary user text starting with __prw_cap_ (not a full UUID) is allowed.

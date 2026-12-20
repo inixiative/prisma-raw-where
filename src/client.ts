@@ -61,7 +61,7 @@ const lowerArgs = (
   if (typeof value === 'string') {
     if (isCapabilityString(value)) {
       throw new RawWhereError(
-        'unspliced_capability',
+        'invalid_value',
         `Ordinary query argument matches the reserved rawWhere capability token format '${CAPABILITY_PREFIX}<uuid>'`,
       );
     }
