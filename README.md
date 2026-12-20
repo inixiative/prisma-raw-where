@@ -58,4 +58,4 @@ const [items, total] = await Promise.all([
 - **MySQL session modes:** MySQL lexing assumes standard Prisma/MySQL defaults (backslash escapes enabled, no `ANSI_QUOTES` double-quoted identifiers inside fragments, no `/*! ... */` executable comments inside fragments).
 - **Logging & hashing `where` objects:** calling `JSON.stringify(where)` directly throws `RawWhereError('unwrapped_client')` by design; pass `where` through `fingerprintRawWhereLeaves(where)` first for logging, cache keys, or pagination cursors.
 - **Prisma `relationJoins`:** when using Prisma's `relationJoins` preview feature on nested `include`s, Prisma may project only selected columns into a derived table; use `relationLoadStrategy: 'query'` on queries combining `relationJoins` with custom-column `include.where` raw predicates.
-- **Zero runtime dependencies:** pure TypeScript over `@prisma/driver-adapter-utils` peer types.
+- **One runtime dependency:** [`@inixiative/globals`](https://www.npmjs.com/package/@inixiative/globals), so ESM and CommonJS copies share one registry of leaves and clients.

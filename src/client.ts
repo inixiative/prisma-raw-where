@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { realmSingleton } from '@inixiative/globals';
 import type {
   SqlDriverAdapter,
   SqlDriverAdapterFactory,
@@ -11,21 +12,18 @@ import { dialectForProviderOrThrow, type SqlDialect } from './dialects';
 import { RawWhereError, rawWhereLabelPrefix } from './errors';
 import { leafFilterSpec } from './leaf';
 import { rewriteQuery } from './rewrite';
-import {
-  CAPABILITY_PREFIX,
-  globalWeakMap,
-  isCapabilityString,
-  isPlainObject,
-  setOwnProperty,
-} from './tokens';
+import { CAPABILITY_PREFIX, isCapabilityString, isPlainObject, setOwnProperty } from './tokens';
 import type { RawWhereClient, RawWhereProvider, RawWhereSpec } from './types';
 
 // why: client extension attaches an unforgeable function token under CLIENT_BRAND_KEY that
 // Prisma propagates through further `$extends(...)` and interactive `$transaction` clients,
 // returning `false` for a bare client captured inside `createClient`.
 const CLIENT_BRAND_KEY = '__inixiativeRawWhereClient';
-const CLIENT_BRANDS_KEY = Symbol.for('inixiative.prisma-raw-where.clientBrands@3');
-const clientBrands = () => globalWeakMap<RawWhereProvider>(CLIENT_BRANDS_KEY);
+const clientBrands = () =>
+  realmSingleton(
+    '@inixiative/prisma-raw-where/clientBrands@1',
+    () => new WeakMap<object, RawWhereProvider>(),
+  );
 
 // Module-private map powering the internal test seam `activeCapabilityCount(client)`.
 const CLIENT_ACTIVE_MAPS = new WeakMap<object, ReadonlyMap<string, RawWhereSpec>>();

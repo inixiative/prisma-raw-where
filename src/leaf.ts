@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { realmSingleton } from '@inixiative/globals';
 import { RawWhereError, rawWhereLabelPrefix } from './errors';
 import { normalizeFragment, validateAnchorOptions } from './normalize';
-import { globalWeakMap, isPlainObject, setOwnProperty } from './tokens';
+import { isPlainObject, setOwnProperty } from './tokens';
 import type {
   NormalizedParam,
   RawWhereLeaf,
@@ -13,9 +14,12 @@ import type {
 
 // why: WeakMap keyed by each leaf's unique toJSON function survives Prisma's argument cloning
 // (which clones plain objects while preserving function identity), auto-GCs with the leaf,
-// and uses Symbol.for so dual ESM/CJS copies recognize leaves without holding any client authority.
-const LEAVES_KEY = Symbol.for('inixiative.prisma-raw-where.leaves@3');
-const leafRegistry = () => globalWeakMap<RawWhereSpec>(LEAVES_KEY);
+// and is one per realm so ESM and CJS copies recognize leaves without holding any client authority.
+const leafRegistry = () =>
+  realmSingleton(
+    '@inixiative/prisma-raw-where/leaves@1',
+    () => new WeakMap<object, RawWhereSpec>(),
+  );
 
 /** Look up the immutable spec for a leaf filter object (`{ toJSON }`). */
 export const leafFilterSpec = (value: unknown): RawWhereSpec | undefined => {

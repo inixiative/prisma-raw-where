@@ -28,13 +28,6 @@ export const setOwnProperty = (
   });
 };
 
-/** Lazily initialize a process-wide WeakMap keyed by a `Symbol.for` registry key (dual ESM/CJS safe). */
-export const globalWeakMap = <Value>(key: symbol): WeakMap<object, Value> => {
-  const root = globalThis as Record<symbol, WeakMap<object, Value> | undefined>;
-  root[key] ??= new WeakMap<object, Value>();
-  return root[key];
-};
-
 export function assertNonEmptySqlName(
   value: unknown,
   code: RawWhereErrorCode,

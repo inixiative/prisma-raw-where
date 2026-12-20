@@ -26,7 +26,7 @@ Types: `SqlLike`, `RawWhereProvider`, `RawWhereClient`, `RawWhereColumn`, `RawWh
 
 | Verb | Only in | Note |
 | --- | --- | --- |
-| build SQL tokens & capability guards | `src/tokens.ts` | `column`, `identifier`, `self`, `isCapabilityString`, `isSqlToken`, `isPlainObject`, `setOwnProperty`, `globalWeakMap`, `assertNonEmptySqlName` |
+| build SQL tokens & capability guards | `src/tokens.ts` | `column`, `identifier`, `self`, `isCapabilityString`, `isSqlToken`, `isPlainObject`, `setOwnProperty`, `assertNonEmptySqlName` |
 | construct & fingerprint leaves | `src/leaf.ts` | Leaf `WeakMap`, `rawWhere`, `defineRawWherePredicate`, `rawWhereFingerprint`, `fingerprintRawWhereLeaves` |
 | normalize & freeze SQL fragments | `src/normalize.ts` | `normalizeFragment` and `validateAnchorOptions` validate and freeze every `SqlLike` at definition time |
 | pair client extension & adapter proxy | `src/client.ts` | `withRawWhere` lowers leaves into per-operation capabilities, revokes them in `finally` and on batch `$transaction` settlement, wraps adapter/transaction queries, and brands extended clients for `isRawWhereClient` |
