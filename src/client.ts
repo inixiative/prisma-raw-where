@@ -19,11 +19,10 @@ import type { RawWhereClient, RawWhereProvider, RawWhereSpec } from './types';
 // Prisma propagates through further `$extends(...)` and interactive `$transaction` clients,
 // returning `false` for a bare client captured inside `createClient`.
 const CLIENT_BRAND_KEY = '__inixiativeRawWhereClient';
-const clientBrands = () =>
-  realmSingleton(
-    '@inixiative/prisma-raw-where/clientBrands@1',
-    () => new WeakMap<object, RawWhereProvider>(),
-  );
+const clientBrands = realmSingleton(
+  '@inixiative/prisma-raw-where/clientBrands@1',
+  () => new WeakMap<object, RawWhereProvider>(),
+);
 
 // Module-private map powering the internal test seam `activeCapabilityCount(client)`.
 const CLIENT_ACTIVE_MAPS = new WeakMap<object, ReadonlyMap<string, RawWhereSpec>>();
@@ -215,7 +214,7 @@ export const withRawWhere = <
   }
 
   const brandToken = () => dialect.provider;
-  clientBrands().set(brandToken, dialect.provider);
+  clientBrands.set(brandToken, dialect.provider);
   CLIENT_ACTIVE_MAPS.set(brandToken, active);
 
   const originalTransaction = (client as { $transaction?: (...args: unknown[]) => unknown })
@@ -300,7 +299,7 @@ const clientBrandToken = (client: unknown): object | undefined => {
 export const isRawWhereClient = (client: unknown, provider?: RawWhereProvider): boolean => {
   const token = clientBrandToken(client);
   if (!token) return false;
-  const actual = clientBrands().get(token);
+  const actual = clientBrands.get(token);
   if (actual === undefined) return false;
   return provider === undefined || actual === provider;
 };

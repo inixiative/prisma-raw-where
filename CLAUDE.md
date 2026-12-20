@@ -26,6 +26,8 @@ Standalone Prisma 7 library for splicing parameterized `Prisma.sql` predicates d
   arrays, unsafe integers, reserved `__prw_cap_<uuid>` strings, and unsupported symbols.
 - **Keep it `json-rules`-agnostic.** This package knows nothing about `json-rules`, `field-map`, or
   app soft-delete rules.
+- **Raise the `@1` in `src/leaf.ts` or `src/client.ts`** when the value that registry holds changes
+  shape: every installed copy of the package shares it.
 - Every exported function has a row in `docs/VERBS.md` (`test/verbs.test.ts` enforces it); no public
   or internal function name starts with `get`.
 

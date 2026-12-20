@@ -15,11 +15,10 @@ import type {
 // why: WeakMap keyed by each leaf's unique toJSON function survives Prisma's argument cloning
 // (which clones plain objects while preserving function identity), auto-GCs with the leaf,
 // and is one per realm so ESM and CJS copies recognize leaves without holding any client authority.
-const leafRegistry = () =>
-  realmSingleton(
-    '@inixiative/prisma-raw-where/leaves@1',
-    () => new WeakMap<object, RawWhereSpec>(),
-  );
+const leafRegistry = realmSingleton(
+  '@inixiative/prisma-raw-where/leaves@1',
+  () => new WeakMap<object, RawWhereSpec>(),
+);
 
 /** Look up the immutable spec for a leaf filter object (`{ toJSON }`). */
 export const leafFilterSpec = (value: unknown): RawWhereSpec | undefined => {
@@ -28,7 +27,7 @@ export const leafFilterSpec = (value: unknown): RawWhereSpec | undefined => {
   if (keys.length !== 1 || keys[0] !== 'toJSON' || typeof value.toJSON !== 'function') {
     return undefined;
   }
-  return leafRegistry().get(value.toJSON);
+  return leafRegistry.get(value.toJSON);
 };
 
 const specForLeafOrFilter = (value: unknown): RawWhereSpec | undefined => {
@@ -73,7 +72,7 @@ export function rawWhere(
       `${label}rawWhere leaf cannot be serialized directly; execute via a withRawWhere() PrismaClient, or call fingerprintRawWhereLeaves() before logging/hashing`,
     );
   };
-  leafRegistry().set(failOnSerialize, spec);
+  leafRegistry.set(failOnSerialize, spec);
   const filter: Record<string, unknown> = { toJSON: failOnSerialize };
   // why: non-enumerable throwing getters ensure accidentally reading Prisma StringFilter
   // properties from a leaf throws instead of silently returning `undefined` (omitted by Prisma).
