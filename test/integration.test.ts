@@ -68,6 +68,23 @@ describe('Prisma 7 + PrismaPg + PGlite integration', () => {
         select: { id: true },
       });
       expect(ids(rows)).toEqual(['ev-1']);
+
+      // README Quick Start: column arithmetic with parameterized multiplier (`spent > budget * 1.1`)
+      // ev-2: 600 > 500 * 1.1 (550); ev-1: 250.5 <= 1100; ev-4: 1990 <= 2200
+      const overBudgetWithBuffer = rawWhere(
+        Prisma.sql`${column('spent')} > ${column('budget')} * ${1.1}`,
+      );
+      const [overItems, overTotal] = await Promise.all([
+        harness.prisma.event.findMany({
+          where: { AND: [{ status: 'active' }, overBudgetWithBuffer] },
+          select: { id: true },
+        }),
+        harness.prisma.event.count({
+          where: { AND: [{ status: 'active' }, overBudgetWithBuffer] },
+        }),
+      ]);
+      expect(ids(overItems)).toEqual(['ev-2']);
+      expect(overTotal).toBe(1);
     });
 
     test('regex (~*), JSONB extraction, and Postgres array membership', async () => {
