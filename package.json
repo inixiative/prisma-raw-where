@@ -9,7 +9,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/VERBS.md"
   ],
   "scripts": {
     "build": "tsup",

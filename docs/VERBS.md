@@ -12,7 +12,7 @@ function (public or internal) starts with `get`.
 | test wrapped client | `isRawWhereClient` | Whether a Prisma 7 client (wrapped, further `$extends`, or interactive `$transaction`) was configured via `withRawWhere`, optionally asserting a specific `RawWhereProvider` (`'postgres' \| 'mysql' \| 'sqlite'`). |
 | wrap a predicate | `rawWhere` | Wraps a parameterized `Prisma.sql` fragment as a reusable, Prisma-compatible `where` leaf whose leaf filter throws `unwrapped_client` if serialized outside `withRawWhere`. |
 | declare a predicate | `defineRawWherePredicate` | Declares a named, reusable `rawWhere` builder function with typed parameters. |
-| reference a column | `column` | Shorthand for `${self}.${identifier(name)}` — references a column on the current model's SQL table qualifier, quoted per dialect at rewrite time. |
+| reference a column | `column` | Shorthand for `${self}.${identifier(name)}`: references a column on the current model's SQL table qualifier, quoted per dialect at rewrite time. |
 | quote an identifier | `identifier` | Creates a deferred standalone SQL identifier token quoted per dialect at rewrite time (`"name"` on Postgres/SQLite, `` `name` `` on MySQL). |
 | test a leaf | `isRawWhereLeaf` | Whether a value is a `rawWhere` leaf (matching its `anchorField`) or its leaf filter object. |
 | fingerprint a leaf | `rawWhereFingerprint` | Returns a deterministic SHA-256 semantic digest of a `rawWhere` leaf or leaf filter (ignoring diagnostic `name`), or `undefined` for non-leaves. |
