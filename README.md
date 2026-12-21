@@ -16,12 +16,13 @@ const prisma = withRawWhere(
   (adapter) => new PrismaClient({ adapter }),
 );
 
-// Column-to-column comparison, pg_trgm, JSONB, arrays, custom SQL — all parameterized:
-const overBudget = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')}`);
+// Column arithmetic, pg_trgm, JSONB, arrays, custom SQL — all parameterized
+// (for plain same-type column comparisons like `spent > budget`, use Prisma's built-in `prisma.event.fields.budget`):
+const overBudgetWithBuffer = rawWhere(Prisma.sql`${column('spent')} > ${column('budget')} * ${1.1}`);
 
 const [items, total] = await Promise.all([
-  prisma.event.findMany({ where: { AND: [{ status: 'active' }, overBudget] } }),
-  prisma.event.count({ where: { AND: [{ status: 'active' }, overBudget] } }),
+  prisma.event.findMany({ where: { AND: [{ status: 'active' }, overBudgetWithBuffer] } }),
+  prisma.event.count({ where: { AND: [{ status: 'active' }, overBudgetWithBuffer] } }),
 ]);
 ```
 
