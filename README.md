@@ -350,6 +350,10 @@ Every exported function has a row in the [verb catalog (`docs/VERBS.md`)](./docs
 
 **Footprint (`v0.2.2`):** 1,944 lines (65.5 KB) of production TypeScript across 14 files in `src/`; 2,688 lines (98.4 KB) of TypeScript under `test/` (67 tests, 421 assertions across 6 test files covering unit rewrites, ESM/CJS bundle sharing, and live PostgreSQL, MySQL, and SQLite databases); 23.1 KB minified ESM bundle (`dist/index.js`) and 23.2 KB CJS bundle (`dist/index.cjs`).
 
+## Contributing
+
+Contributions are welcome. Read the [contributing guide](https://github.com/inixiative/.github/blob/main/CONTRIBUTING.md) before you open a pull request. Aron Greenspan and the inixiative project own all inixiative work, and merged contributions become theirs under the contributor agreement.
+
 ## License
 
 MIT
